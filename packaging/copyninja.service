@@ -1,0 +1,17 @@
+[Unit]
+Description=CopyNinja — Clipboard History Daemon
+Documentation=https://github.com/Yogesh190602/Copyninjaa
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/copyninja daemon
+Restart=on-failure
+RestartSec=3s
+Environment=RUST_LOG=info
+
+[Install]
+# default.target: plain Hyprland/sway/i3 never activate graphical-session.target,
+# and the daemon waits for the display itself (retry loop).
+WantedBy=default.target graphical-session.target
