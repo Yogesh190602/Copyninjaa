@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.3.0] - 2026-12-25
+
+### Added
+- Install without cloning: `curl -fsSL https://raw.githubusercontent.com/Yogesh190602/copyninjaa/main/install.sh | bash`. Questions are asked on the terminal; `--yes` agrees up front, and without a terminal nothing that needs asking is done
+- `copyninja doctor`: the health check is part of the program. `--fix` repairs what doesn't need root (services, history permissions, a bad `paste_mode`, a missing shortcut) and prints the commands that do; it never runs sudo. `doctor.sh` now just runs it
+- `copyninja setup`: sets up the service, shortcut and window rules after installing a package; `--undo` reverts it
+- `.deb` packages for Debian 12+ and Ubuntu 22.04+ (amd64, arm64) on each release, and PKGBUILDs for the AUR
+- `copyninja pause [minutes]` and `copyninja resume` stop and continue recording; the picker shows it while paused
+- `max_age_days` deletes unpinned clips after some days, from the backups and the sync folder too
+- `ignore_apps` skips copies made in the listed apps. Works on Hyprland, Sway and X11; GNOME, KDE and other Wayland desktops don't reveal the focused window
+
+### Changed
+- `install.sh` and `uninstall.sh` read answers from the terminal instead of standard input; `uninstall.sh --yes` skips the questions and keeps your data
+- Release binaries for arm64 are built on Ubuntu 22.04, so they run on older systems
+
 ## [1.2.3] - 2026-12-25
 
 ### Fixed
