@@ -6,6 +6,9 @@
 #            `copyninja setup --undo` runs this, before removing a package.
 set -euo pipefail
 
+# In one block, so a download cut off halfway (curl … | bash) does nothing.
+{
+
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[✓]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
@@ -226,3 +229,5 @@ fi
 echo ""
 info "CopyNinja has been uninstalled."
 echo ""
+exit 0
+}

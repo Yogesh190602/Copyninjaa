@@ -461,6 +461,20 @@ EXTRA_PATH="$TMP/apt-get" run piped "$TMP/ask-pkg" x11 XFCE RELEASE_SHA=ok -- --
 expect '--yes: installs the missing package' grep -q 'sudo apt-get install -y libnotify-bin' "$TMP/sudo.log"
 rm -f "$TMP/sudo.log"; BIN="$BIN_ALL"
 
+# uninstall.sh works the same way.
+H="$TMP/piped"; : > "$H/.clipboard_history.json"
+printf 'cat "%s" | bash\n' "$REPO/uninstall.sh" > "$TMP/piped-uninstall.sh"
+cp "$TMP/piped.sh" "$TMP/piped-install.sh"; cp "$TMP/piped-uninstall.sh" "$TMP/piped.sh"
+run piped "$H" x11 XFCE
+expect 'piped uninstall without a terminal: removes nothing' [ -x "$H/.local/bin/copyninja" ]
+TTY_ANSWERS='y\nn\nn\n' run piped "$H" x11 XFCE
+expect 'piped uninstall: removes the program' [ ! -e "$H/.local/bin/copyninja" ]
+expect 'piped uninstall: "n" keeps the history' [ -e "$H/.clipboard_history.json" ]
+head -c 6000 "$REPO/uninstall.sh" > "$TMP/half.sh"
+cp "$TMP/piped-install.sh" "$TMP/piped.sh"; run piped "$H" x11 XFCE RELEASE_SHA=ok
+env -i PATH="$BIN" HOME="$H" bash -s -- --yes < "$TMP/half.sh" > "$OUT" 2>&1
+expect 'piped uninstall: a download cut off halfway does nothing' [ -x "$H/.local/bin/copyninja" ]
+
 # ── Setup after installing a package ──────────────────────────────────────
 echo '# setup'
 H="$TMP/setup"; mkdir -p "$H/.config/hypr"; echo '# mine' > "$H/$CONF"
