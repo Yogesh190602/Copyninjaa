@@ -1,5 +1,6 @@
 pub mod dbus;
 pub mod session;
+pub mod source;
 pub mod wayland;
 pub mod x11;
 
@@ -15,6 +16,26 @@ const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 /// managers shouldn't keep.
 pub fn is_secret(types: &[String]) -> bool {
     types.iter().any(|t| t == PASSWORD_HINT)
+}
+
+/// True if the clip that was just copied must not even be read: recording is
+/// paused, or it comes from an app on the `ignore_apps` list.
+pub(crate) async fn skip_capture() -> bool {
+    let skip = || {
+        let storage = crate::storage::global();
+        if storage.paused().is_some() {
+            debug!("Recording is paused, skipping a clip");
+            return true;
+        }
+        if storage.ignore_apps.is_empty() {
+            return false;
+        }
+        let app = source::focused_app();
+        debug!("Clip copied while {:?} was focused", app);
+        app.is_some_and(|app| source::is_ignored(&app, &storage.ignore_apps))
+    };
+    // If the check itself breaks, don't record.
+    tokio::task::spawn_blocking(skip).await.unwrap_or(true)
 }
 
 /// Run storage work (file I/O, hashing) off the async runtime's worker threads.
@@ -102,8 +123,18 @@ pub(crate) fn percent_decode(s: &str) -> String {
 }
 
 pub fn run() {
+    let storage = crate::storage::global();
+    if storage.max_age_secs.is_some() {
+        // Before sync starts, so expired clips aren't shared again.
+        storage.expire();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(60));
+            storage.expire();
+        });
+    }
+
     // Start sync watcher if enabled
-    crate::sync::start_watcher(crate::storage::global());
+    crate::sync::start_watcher(storage);
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {

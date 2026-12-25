@@ -210,7 +210,7 @@ fi
 # ── 5. Remove clipboard history ───────────────────────────────────────────
 if ask "  Delete clipboard history and cached images (~/.clipboard_history.json + backups + ~/.local/share/copyninja/images)?"; then
     rm -f "$HOME/.clipboard_history.json" "$HOME"/.clipboard_history.json.bak.* \
-          "$HOME"/.clipboard_history.json.tmp* "$HOME/.clipboard_history.lock"
+          "$HOME"/.clipboard_history.json.tmp* "$HOME/.clipboard_history.lock" "$HOME/.clipboard_history.paused"
     rm -rf "$HOME/.local/share/copyninja/images"
     info "Removed history file, backups, and cached images."
 fi

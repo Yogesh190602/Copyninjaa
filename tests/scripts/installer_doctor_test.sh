@@ -479,6 +479,27 @@ expect 'packaged: starts from an ./install.sh unit' [ -e "$H/.config/systemd/use
 expect 'packaged: setup works' run install.sh "$H" x11 XFCE COPYNINJA_BIN="$TMP/usr/bin/copyninja" -- --setup
 expect 'packaged: the old unit no longer hides the package one' [ ! -e "$H/.config/systemd/user/copyninja.service" ]
 
+# ── Pause and ignore_apps ─────────────────────────────────────────────────
+echo '# privacy'
+H="$(healthy_home privacy)"; mkdir -p "$H/.config/copyninja"
+run app "$H" x11 XFCE -- pause 30
+expect 'pause 30: says until when' grep -qE 'Recording is paused until ([0-9-]+ )?[0-9]{2}:[0-9]{2}\.' "$OUT"
+run app "$H" x11 XFCE -- doctor
+expect 'pause: the doctor mentions it' says 'recording is paused until'
+expect 'pause: is not a problem' says 'All checks passed'
+run app "$H" x11 XFCE -- pause
+expect 'pause: without minutes lasts until resume' says 'Recording is paused until you resume it.'
+expect 'pause: the file is private' [ "$(stat -c %a "$H/.clipboard_history.paused")" = 600 ]
+expect 'resume: works' run app "$H" x11 XFCE -- resume
+expect 'resume: works when not paused' run app "$H" x11 XFCE -- resume
+expect 'resume: nothing left' [ ! -e "$H/.clipboard_history.paused" ]
+expect 'pause 0 is refused' not run app "$H" x11 XFCE -- pause 0
+echo 'ignore_apps = ["KeePassXC"]' > "$H/.config/copyninja/config.toml"
+run app "$H" wayland KDE -- doctor
+expect 'ignore_apps: warns where it cannot work' says "ignore_apps can't work for native Wayland apps on KDE"
+run app "$H" x11 KDE -- doctor
+expect 'ignore_apps: no warning on X11' says 'All checks passed'
+
 echo '# safety'
 expect 'sudo was never called' [ ! -e "$TMP/sudo.log" ]
 expect 'ydotool never sent keys' [ ! -e "$TMP/keys-sent" ]

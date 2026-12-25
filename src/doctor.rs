@@ -4,6 +4,7 @@
 use crate::config::{self, Config, PasteMode};
 use crate::daemon::session::{self, SessionType};
 use crate::setup;
+use crate::storage::Storage;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -196,6 +197,7 @@ fn check_all() -> Vec<Section> {
         ),
     }];
     settings.extend(check_config(&config, &warnings, gnome_wayland));
+    settings.extend(check_ignore_apps(&config, wayland, &desktop));
     settings.push(check_shortcut(&desktop));
 
     vec![
@@ -292,6 +294,23 @@ fn check_config(config: &Config, warnings: &[String], gnome_wayland: bool) -> Ve
         });
     }
     checks
+}
+
+/// `ignore_apps` only works where the focused window can be identified.
+fn check_ignore_apps(config: &Config, wayland: Option<bool>, desktop: &str) -> Option<Check> {
+    let desktop_lower = desktop.to_lowercase();
+    if config.ignore_apps.is_empty()
+        || wayland != Some(true)
+        || ["hyprland", "sway"]
+            .iter()
+            .any(|d| desktop_lower.contains(d))
+    {
+        return None;
+    }
+    Some(Check::warn(
+        format!("ignore_apps can't work for native Wayland apps on {}", desktop),
+        "the desktop doesn't say which window a copy comes from; run `copyninja pause` before copying secrets",
+    ))
 }
 
 fn check_shortcut(desktop: &str) -> Check {
@@ -503,13 +522,20 @@ fn history_files(config: &Config) -> Vec<PathBuf> {
 
 fn check_history(config: &Config) -> Vec<Check> {
     let files = history_files(config);
+    let paused = Storage::pause_state(&config.history_file).map(|pause| {
+        Check::note(format!(
+            "recording is paused {} (`copyninja resume`)",
+            pause
+        ))
+    });
     if !config.history_file.exists() {
-        return vec![Check::warn(
+        let missing = Check::warn(
             "no history file yet",
             "copy some text; it should appear within 1 second",
-        )];
+        );
+        return std::iter::once(missing).chain(paused).collect();
     }
-    let mut checks = Vec::new();
+    let mut checks: Vec<Check> = paused.into_iter().collect();
     let mode = |path: &Path| fs::metadata(path).map_or(0, |m| m.permissions().mode() & 0o777);
     checks.push(match files.iter().find(|f| mode(f) & 0o077 != 0) {
         None => Check::ok("history is private (only you can read it)"),

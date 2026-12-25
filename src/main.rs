@@ -27,6 +27,14 @@ enum Commands {
     Daemon,
     /// Open the clipboard picker UI
     Pick,
+    /// Stop recording copies, for some minutes or until `resume`
+    Pause {
+        /// Resume by itself after this many minutes
+        #[arg(value_parser = clap::value_parser!(u32).range(1..=525_600))]
+        minutes: Option<u32>,
+    },
+    /// Record copies again after `pause`
+    Resume,
     /// List the built-in picker themes
     Themes,
     /// Check the installation and explain how to fix problems
@@ -67,6 +75,32 @@ fn main() {
         Commands::Pick => {
             storage::init(&config);
             picker::run(&config);
+        }
+        Commands::Pause { minutes } => {
+            storage::init(&config);
+            exit_unless(match storage::global().pause(minutes) {
+                Ok(pause) => {
+                    println!("Recording is paused {}.", pause);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Cannot pause: {}", e);
+                    false
+                }
+            });
+        }
+        Commands::Resume => {
+            storage::init(&config);
+            exit_unless(match storage::global().resume() {
+                Ok(()) => {
+                    println!("Recording copies.");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Cannot resume: {}", e);
+                    false
+                }
+            });
         }
         Commands::Themes => list_themes(&config.appearance.theme),
         Commands::Doctor { fix } => exit_unless(doctor::run(fix)),
