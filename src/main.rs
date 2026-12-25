@@ -7,6 +7,7 @@ mod setup;
 mod storage;
 mod sync;
 mod theme;
+mod ydotool;
 
 use clap::{Parser, Subcommand};
 
@@ -50,6 +51,9 @@ enum Commands {
         #[arg(long)]
         undo: bool,
     },
+    /// Print the ydotoold socket that auto-paste uses (for install.sh)
+    #[command(hide = true)]
+    YdotoolSocket,
 }
 
 fn main() {
@@ -105,6 +109,7 @@ fn main() {
         Commands::Themes => list_themes(&config.appearance.theme),
         Commands::Doctor { fix } => exit_unless(doctor::run(fix)),
         Commands::Setup { undo } => exit_unless(setup::run(undo)),
+        Commands::YdotoolSocket => exit_unless(doctor::print_ydotool_socket()),
     }
 }
 

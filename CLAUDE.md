@@ -43,6 +43,8 @@ Two-process model invoked via clap subcommands in `main.rs`:
 
 - **Setup** (`src/setup.rs`): embeds `install.sh` and `uninstall.sh` and runs their per-user steps (`--setup`, `--shortcut`), so packages, the doctor and the installer share one implementation. `packaging/copyninja.service` must match the unit in `install.sh` (a test checks it).
 
+- **ydotool** (`src/ydotool.rs`): `find()` decides how ydotool may be used, for the picker, the doctor and `install.sh` (through the hidden `copyninja ydotool-socket`). It returns `Access::Socket` for 1.x (`YDOTOOL_SOCKET`, else the default places, else `--socket-path` of a running ydotoold) or `Access::Direct` for 0.x. Always run ydotool through `Access::command()`. Sockets that another user owns or could replace are refused, since clip text is typed into them.
+
 - **Source app** (`src/daemon/source.rs`): the focused window for `ignore_apps`, via hyprctl, swaymsg or xdotool. Returns None for native windows on GNOME/KDE Wayland.
 
 ## Key Design Decisions

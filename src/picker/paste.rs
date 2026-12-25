@@ -1,5 +1,7 @@
 use crate::config::PasteMode;
+use crate::ydotool::{self, Access};
 use log::{debug, warn};
+use std::cell::LazyCell;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -393,11 +395,11 @@ fn wait_for_focus_loss() {
 
 /// Send the paste shortcut through ydotool. Tries the ydotool 1.x keycode
 /// syntax, then the 0.1.x key-name syntax shipped by Debian/Ubuntu.
-fn ydotool_key(keys: PasteKeys) -> bool {
+fn ydotool_key(ydotool: &Access, keys: PasteKeys) -> bool {
     let v1 = [&["key"][..], keys.ydotool_events()].concat();
     let v0 = ["key", keys.combo()];
     for args in [&v1[..], &v0[..]] {
-        match Command::new("ydotool").args(args).output() {
+        match ydotool.command().args(args).output() {
             Ok(output) if output.status.success() => return true,
             Ok(output) => debug!("ydotool {:?} failed (status {})", args, output.status),
             Err(_) => {
@@ -427,13 +429,25 @@ pub fn simulate_paste(text: &str, keys: PasteKeys, target: &Target) {
     let wayland = is_wayland();
     let gnome_wayland = is_gnome_wayland();
     debug!("Pasting with {:?}", keys);
+    // Looked up only when needed, and at most once.
+    let ydotool = LazyCell::new(|| {
+        ydotool::find(std::env::var_os(ydotool::SOCKET_VAR).as_deref())
+            .inspect(|access| debug!("ydotool access: {:?}", access))
+            .inspect_err(|problem| warn!("Can't paste with ydotool: {}", problem))
+            .ok()
+    });
+    let ydotool_key = || {
+        ydotool
+            .as_ref()
+            .is_some_and(|ydotool| ydotool_key(ydotool, keys))
+    };
 
     // On GNOME Wayland, try ydotool key FIRST.
     // Mutter doesn't fully support the wlroots virtual-keyboard-v1 protocol
     // that wtype uses, so wtype often reports success but no paste reaches
     // the focused window (especially for Ctrl+Shift+V into terminals).
     if gnome_wayland {
-        if ydotool_key(keys) {
+        if ydotool_key() {
             debug!("Auto-paste via ydotool key succeeded (GNOME Wayland priority)");
             return;
         }
@@ -479,14 +493,18 @@ pub fn simulate_paste(text: &str, keys: PasteKeys, target: &Target) {
     }
 
     // 3. ydotool key (instant paste from clipboard via uinput)
-    if !gnome_wayland && ydotool_key(keys) {
+    if !gnome_wayland && ydotool_key() {
         debug!("Auto-paste via ydotool key succeeded");
         return;
     }
 
     // 4. ydotool type — only where typing can't run commands or garble text
-    if safe_to_type(text, keys == PasteKeys::CtrlShiftV) {
-        match Command::new("ydotool")
+    let typing = ydotool
+        .as_ref()
+        .filter(|_| safe_to_type(text, keys == PasteKeys::CtrlShiftV));
+    if let Some(ydotool) = typing {
+        match ydotool
+            .command()
             .args(["type", "--key-delay", "0", "--key-hold", "0", "--file", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
