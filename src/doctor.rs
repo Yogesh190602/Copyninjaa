@@ -317,7 +317,7 @@ fn check_shortcut(desktop: &str) -> Check {
     let missing = || {
         Check::warn(
             "no shortcut for the picker found",
-            "`copyninja doctor --fix` adds Super+Shift+V",
+            "`copyninja doctor --fix` adds Super+Shift+V, or prints what to add",
         )
         .fix(Fix::Shortcut)
     };
@@ -620,7 +620,19 @@ fn apply(fix: Fix) {
                 .all(|file| fs::set_permissions(file, fs::Permissions::from_mode(0o600)).is_ok()),
         ),
     };
-    println!("  {}: {}", what, if done { "done" } else { "FAILED" });
+    // Hyprland's Lua config is never edited; the lines to paste were printed.
+    let by_hand = done
+        && matches!(fix, Fix::Setup | Fix::Shortcut)
+        && check_shortcut(&desktop()).level == Level::Warn;
+    println!(
+        "  {}: {}",
+        what,
+        match (done, by_hand) {
+            (_, true) => "follow the steps printed above",
+            (true, _) => "done",
+            (false, _) => "FAILED",
+        }
+    );
 }
 
 /// Enable and start a user service, and see that it doesn't crash right away.

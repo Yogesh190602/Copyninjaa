@@ -278,6 +278,12 @@ for desktop in Hyprland sway i3; do
     expect "fix: $desktop: ends healthy" says 'All checks passed'
 done
 
+H="$(healthy_home fix-lua)"; mkdir -p "$H/.config/hypr"; echo '-- mine' > "$H/.config/hypr/hyprland.lua"
+run app "$H" wayland Hyprland HYPR_VERSION=0.57.0 -- doctor --fix
+expect 'fix: Hyprland Lua: prints the lines' says 'hl.bind("SUPER + SHIFT + V"'
+expect 'fix: Hyprland Lua: does not claim it is done' says 'set the shortcut: follow the steps printed above'
+expect 'fix: Hyprland Lua: file unchanged' [ "$(cat "$H/.config/hypr/hyprland.lua")" = '-- mine' ]
+
 # Same package names as install.sh, per distro.
 echo '# packages'
 
