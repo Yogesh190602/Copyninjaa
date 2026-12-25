@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.3] - 2026-12-25
+
+### Fixed
+- `doctor.sh` detects sessions like the installer, checks required GTK4 and `notify-send` runtimes, treats session-optional tools as notes, and exits non-zero on failures
+- `doctor.sh` and `install.sh` account for ydotool 0.1.x not needing a daemon; installer reports missing service units accurately and verifies the CopyNinja daemon reaches a stable active state
+- `install.sh` verifies every prebuilt binary checksum and builds from source when a checksum is missing
+- Hyprland 0.53+ gets the new window-rule syntax, while installer-owned legacy rules are migrated without changing user-written lines
+- KDE Plasma now has explicit shortcut setup instructions; README install paths and runtime descriptions are corrected
+
+### Added
+- CI checks formatting, clippy, Rust tests and shellcheck; release builds test first and include a native aarch64 runner
+- MIT license
+
 ## [1.2.2] - 2026-10-15
 
 ### Changed
