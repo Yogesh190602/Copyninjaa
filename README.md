@@ -65,7 +65,7 @@ Daemon (copyninja daemon)             Picker (copyninja pick)
 ### Install
 
 ```bash
-cd copyninja-1-2-3
+cd copyninjaa
 ./install.sh
 ```
 
@@ -73,7 +73,7 @@ This will:
 1. **Acquire the binary** — tries to download a prebuilt binary from the latest [GitHub Release](https://github.com/Yogesh190602/Copyninjaa/releases) matching your architecture (`x86_64` / `aarch64`), but only if that release is the same version as your checkout. It installs a prebuilt binary only after its SHA256 file verifies; otherwise it builds this checkout from source. Force a source build with `COPYNINJA_BUILD_FROM_SOURCE=1 ./install.sh`.
 2. Install to `~/.local/bin/copyninja`
 3. Set up the systemd user service (starts at login on every desktop, including plain Hyprland/Sway/i3)
-4. Configure the Super+Shift+V keybinding for your DE. KDE Plasma displays exact manual steps because its global shortcut storage varies between Plasma versions and existing custom shortcuts.
+4. Configure the Super+Shift+V keybinding for your DE. KDE Plasma displays exact manual steps because its global shortcut storage varies between Plasma versions and existing custom shortcuts. When Hyprland is configured in Lua (`hyprland.lua` on 0.55+, always on 0.57+), it prints the lines to paste instead of editing your code.
 5. On **Wayland**, offer to install a udev rule giving your desktop session write access to `/dev/uinput`, which `ydotool` needs to send the paste keystroke. This grants access to `/dev/uinput` only; the old approach of joining the `input` group would let every program read all keyboards, so it's only offered as a fallback.
 6. If an older version of the installer created `~/.config/copyninja/config.toml` on GNOME Wayland with `paste_mode = "terminal"`, switch it to `"auto"` (see [Paste mode](#paste-mode) below). A config you wrote or edited yourself is left alone.
 
@@ -123,7 +123,7 @@ If auto-paste silently fails or something seems off, run the bundled diagnostic:
 ./doctor.sh
 ```
 
-It verifies: binary presence, daemon status, config file problems, GTK4 and notification runtime requirements, session-required clipboard tools, Wayland paste fallbacks, `/dev/uinput` access, and history file permissions. Missing required items produce a non-zero exit status; optional tools are notes. `ydotool` 0.1.x does not require a daemon, while newer versions are checked for a user service.
+It verifies: binary presence, daemon status, config file problems, GTK4 and notification runtime requirements, session-required clipboard tools, Wayland paste fallbacks, `/dev/uinput` access, and history file permissions. Missing required items produce a non-zero exit status; optional tools are notes. `ydotool` 0.1.x does not require a daemon, while 1.x is checked for a running `ydotoold`.
 
 ### D-Bus Interface
 
@@ -276,7 +276,7 @@ CopyNinja supports syncing clipboard history across machines using any file-sync
 
 | DE | Clipboard | Auto-paste | Keybinding |
 |----|-----------|------------|------------|
-| Hyprland | wl-paste | wtype | Auto-configured |
+| Hyprland | wl-paste | wtype | Auto-configured in `hyprland.conf`; for `hyprland.lua`, paste the lines `install.sh` prints |
 | Sway | wl-paste | wtype | Auto-configured |
 | GNOME (Wayland) | wl-paste | ydotool | Auto-configured |
 | KDE (Wayland) | wl-paste | ydotool | Manual: System Settings → Shortcuts → Add New → Command or Script; set command to `copyninja pick` and shortcut to Meta+Shift+V |
@@ -286,7 +286,7 @@ CopyNinja supports syncing clipboard history across machines using any file-sync
 ## Project Structure
 
 ```
-copyninja-1-2-3/
+copyninjaa/
 ├── src/
 │   ├── main.rs              # CLI entry point (daemon/pick/themes subcommands)
 │   ├── config.rs             # TOML config loading with defaults
