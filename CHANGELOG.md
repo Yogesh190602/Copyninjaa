@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.3.1] - 2026-12-25
+
+### Fixed
+- Auto-paste failed when `ydotoold` runs with its own `--socket-path` (for example as a system service) and `YDOTOOL_SOCKET` isn't set. The picker now finds the socket: `YDOTOOL_SOCKET` if set, then ydotool's default places, then the path a running `ydotoold` was started with
+- ydotool is only used with a socket that belongs to you or root and that nobody else can replace, so another user's `/tmp/.ydotool_socket` never receives clip text
+- `copyninja doctor` said "ydotoold running" whenever such a process existed. It now connects to the socket (without sending keys), and says what is wrong if it can't: not running, no permission, `YDOTOOL_SOCKET` pointing at a dead socket, or `ydotool.service` masked
+- `copyninja doctor --fix` and `install.sh` leave the services alone when a usable `ydotoold` already answers, and never unmask a unit
+
+### Added
+- `copyninja doctor` warns when `auto_paste = false`, and when `YDOTOOL_SOCKET` differs between the shell and the desktop session
+
 ## [1.3.0] - 2026-12-25
 
 ### Added

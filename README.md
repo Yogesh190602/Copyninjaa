@@ -370,6 +370,7 @@ copyninjaa/
 │   ├── storage.rs            # History storage, backup rotation, dedup, pruning
 │   ├── sync.rs               # Cross-device sync (export, import, tombstones, watcher)
 │   ├── theme.rs              # Built-in color themes, resolving [appearance]
+│   ├── ydotool.rs            # Finds a usable ydotoold socket, for auto-paste and the doctor
 │   ├── daemon/
 │   │   ├── mod.rs            # Daemon orchestration + retry loop
 │   │   ├── session.rs        # Wayland/X11 session detection
@@ -407,7 +408,8 @@ Release binaries and `.deb` packages are built by GitHub Actions (`.github/workf
 ## Known Limitations
 
 - **GNOME Wayland window detection** — the focused window can't be identified without a shell extension, so auto-paste uses `Shift+Insert` there and also sets the primary selection. An app that doesn't paste on `Shift+Insert` needs `paste_mode = "normal"` (or `"terminal"`). See [Paste mode](#paste-mode) for details.
-- **GNOME/KDE Wayland auto-paste** — requires write access to `/dev/uinput`. ydotool 1.x also requires a running daemon; 0.1.x (used by Debian/Ubuntu) uses uinput directly. `install.sh` sets up udev access and enables `ydotool.service` when the unit exists. If auto-paste still shows "Auto-paste is unavailable", run `copyninja doctor`; if you used the `input` group fallback, log out and back in.
+- **GNOME/KDE Wayland auto-paste** — requires write access to `/dev/uinput`. ydotool 1.x also requires a running daemon; 0.1.x (used by Debian/Ubuntu) uses uinput directly. `install.sh` sets up udev access and enables `ydotool.service` when the unit exists. If auto-paste still shows "Auto-paste is unavailable", run `copyninja doctor`, which connects to `ydotoold` without sending keys; if you used the `input` group fallback, log out and back in.
+- **`ydotoold` with its own socket** — a `ydotoold` started as a system service works too, without setting `YDOTOOL_SOCKET`: CopyNinja finds the `--socket-path` it was started with. The socket must belong to you or root and let you connect (`ydotoold --socket-own=$(id -u):$(id -g)`). If `YDOTOOL_SOCKET` is set in your desktop session, only that socket is used.
 - **Image auto-paste** — always fires `Ctrl+V` regardless of `paste_mode`, since `Ctrl+Shift+V` and `Shift+Insert` never paste images in any common app. Pasting works in browsers, image editors (GIMP, Inkscape), document apps (LibreOffice), etc. Terminals cannot accept image paste.
 - **File-manager image copy** — Ctrl+C on an image file in Nautilus/Files/Nemo/Thunar/Dolphin puts a file URI in the clipboard, not image bytes. CopyNinja detects this, reads the file, and stores it as a proper image entry.
 - **Sync and `max_entries`** — each device trims the shared folder to its own `max_entries`, so use the same limit on every synced device
