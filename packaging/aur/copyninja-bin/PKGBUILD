@@ -1,0 +1,26 @@
+# Maintainer: Yogesh <112334181+Yogesh190602@users.noreply.github.com>
+# After publishing a release, run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
+pkgname=copyninja-bin
+pkgver=1.3.0
+pkgrel=1
+pkgdesc="Clipboard history manager for Wayland and X11 with a GTK4 picker, themes and sync (prebuilt)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Yogesh190602/Copyninjaa"
+license=('MIT')
+depends=('bash' 'gtk4' 'libnotify' 'wl-clipboard' 'wtype' 'xclip' 'xdotool' 'ydotool')
+provides=("copyninja=$pkgver")
+conflicts=('copyninja')
+options=('!strip' '!debug')
+install=copyninja.install
+source_x86_64=("copyninja-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/copyninja-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("copyninja-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/copyninja-aarch64-unknown-linux-gnu.tar.gz")
+# Placeholders: fail on purpose until updpkgsums fills in the real checksums.
+sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000')
+
+package() {
+    install -Dm755 copyninja "$pkgdir/usr/bin/copyninja"
+    install -Dm644 copyninja.service "$pkgdir/usr/lib/systemd/user/copyninja.service"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/copyninja/"
+}

@@ -1,0 +1,8 @@
+post_install() {
+    echo "Finish as your normal user (not root): copyninja setup"
+    echo "Before removing the package:            copyninja setup --undo"
+}
+
+post_upgrade() {
+    echo "Restart the daemon as your normal user: systemctl --user restart copyninja"
+}

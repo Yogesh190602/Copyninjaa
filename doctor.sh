@@ -13,6 +13,7 @@ for bin in "$HOME/.local/bin/copyninja" "$(command -v copyninja)"; do
         echo "$bin is older than 1.3.0 and has no doctor yet: re-run ./install.sh to update it."
         exit 1
     fi
+    # shellcheck disable=SC2093  # the loop only looks for the first usable copy
     exec "$bin" doctor "$@"
 done
 echo "CopyNinja is not installed: run ./install.sh"
