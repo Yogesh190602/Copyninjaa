@@ -125,7 +125,7 @@ fn default_history_file() -> PathBuf {
         .join(".clipboard_history.json")
 }
 
-fn config_path() -> Option<PathBuf> {
+pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("copyninja").join("config.toml"))
 }
 

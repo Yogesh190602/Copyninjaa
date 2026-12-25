@@ -89,7 +89,7 @@ pub fn detect() -> SessionType {
     detect_from_processes().unwrap_or(SessionType::Unknown)
 }
 
-fn uid() -> Option<u32> {
+pub fn uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 

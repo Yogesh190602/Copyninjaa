@@ -1,7 +1,9 @@
 mod config;
 mod content;
 mod daemon;
+mod doctor;
 mod picker;
+mod setup;
 mod storage;
 mod sync;
 mod theme;
@@ -27,20 +29,35 @@ enum Commands {
     Pick,
     /// List the built-in picker themes
     Themes,
+    /// Check the installation and explain how to fix problems
+    Doctor {
+        /// Repair what doesn't need root, and print the commands that do
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Set up the service, shortcut and window rules for your user
+    /// (once, after installing a package; ./install.sh does it for you)
+    Setup {
+        /// Undo the setup, before removing the package
+        #[arg(long)]
+        undo: bool,
+    },
 }
 
 fn main() {
+    let cli = Cli::parse();
     let (config, config_warnings) = config::load();
 
     // Initialize logging from config (RUST_LOG env var overrides)
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(&config.log_level))
         .init();
     // Reported only now: the logger didn't exist while the config was read.
-    for warning in &config_warnings {
-        log::warn!("Config: {}", warning);
+    // (The doctor shows them in its own list.)
+    if !matches!(cli.command, Commands::Doctor { .. }) {
+        for warning in &config_warnings {
+            log::warn!("Config: {}", warning);
+        }
     }
-
-    let cli = Cli::parse();
 
     match cli.command {
         Commands::Daemon => {
@@ -52,6 +69,14 @@ fn main() {
             picker::run(&config);
         }
         Commands::Themes => list_themes(&config.appearance.theme),
+        Commands::Doctor { fix } => exit_unless(doctor::run(fix)),
+        Commands::Setup { undo } => exit_unless(setup::run(undo)),
+    }
+}
+
+fn exit_unless(ok: bool) {
+    if !ok {
+        std::process::exit(1);
     }
 }
 

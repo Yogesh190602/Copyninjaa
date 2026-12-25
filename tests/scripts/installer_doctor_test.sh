@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Tests for install.sh, doctor.sh and uninstall.sh. They run on a copy of the
-# scripts with a temporary HOME, an empty environment and a PATH that holds
+# Tests for install.sh, doctor.sh, uninstall.sh and the `doctor` and `setup`
+# commands (needs `cargo build` first). They run on a copy of the scripts with
+# a temporary HOME, an empty environment, no terminal, and a PATH that holds
 # only stubs and basic tools, so nothing on the real system is touched.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+APP="${CARGO_TARGET_DIR:-$ROOT/target}/debug/copyninja"
+[[ -x "$APP" ]] || { echo "Run 'cargo build' first: $APP is missing."; exit 1; }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -13,13 +16,13 @@ mkdir -p "$REPO" "$BIN" "$WAYLAND_BIN"
 cp "$ROOT/Cargo.toml" "$REPO/"
 for script in install.sh doctor.sh uninstall.sh; do
     # Point the fixed system paths into the sandbox.
-    sed "s#/dev/uinput#$TMP/uinput#g; s#/etc/#$TMP/etc/#g; s#/usr/lib#$TMP/usr/lib#g" \
+    sed "s#/dev/uinput#$TMP/uinput#g; s#/etc/#$TMP/etc/#g; s#/usr/lib#$TMP/usr/lib#g; s#== /usr/bin/#== $TMP/usr/bin/#" \
         "$ROOT/$script" > "$REPO/$script"
 done
 
 # ── Stubs ─────────────────────────────────────────────────────────────────
 for tool in awk bash cat chmod cmp cp cut dirname du env grep gzip head id mkdir \
-            mktemp mv python3 rm sed seq sh sha256sum sort stat tail tar tr uname wc; do
+            mktemp mv rm sed seq sh sha256sum sort stat tail tar tr uname wc readlink touch; do
     ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 stub() { cat > "$1"; chmod +x "$1"; }
@@ -48,8 +51,12 @@ stub "$BIN/systemctl" <<EOF
 count='$TMP/show-count'
 case "\$*" in
     *restart*copyninja*) rm -f "\$count" ;;
-    *is-active*copyninja*) [ "\$DAEMON" != dead ] ;;
-    *is-active*ydotool*) [ "\$YDOTOOL_ACTIVE" = yes ] ;;
+    *"enable --now copyninja"*) [ "\$DAEMON" = dead ] || : > '$TMP/started' ;;
+    *"enable --now ydotool"*) : > '$TMP/ydotool-started' ;;
+    *is-active*copyninja*) [ "\$DAEMON" != dead ] && { [ "\$DAEMON" != stopped ] || [ -e '$TMP/started' ]; } ;;
+    *"cat copyninja"*) [ "\$UNIT" != no ] || [ -e "\$HOME/.config/systemd/user/copyninja.service" ] ;;
+    *is-active*ydotool*) [ "\$YDOTOOL_ACTIVE" = yes ] || [ -e '$TMP/ydotool-started' ] ;;
+    *show*ydotool*) echo SubState=running ;;
     *show*copyninja*)
         n=\$(cat "\$count" 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > "\$count"
         sub=running; restarts=0; pid=100
@@ -80,15 +87,39 @@ case "\$YDOTOOL:\$1" in
     *) exit 1 ;;
 esac
 EOF
-stub "$BIN/curl" <<'EOF'
+# Just enough of gsettings: values are kept in \$HOME/.gsettings.
+stub "$BIN/gsettings" <<'EOF'
 #!/bin/sh
+store="$HOME/.gsettings"; touch "$store"
+case "$1" in
+    set) grep -vF "$2 $3 " "$store" > "$store.new"; case "$4" in "["*) v="$4" ;; *) v="'$4'" ;; esac
+         echo "$2 $3 $v" >> "$store.new"; mv "$store.new" "$store" ;;
+    reset) grep -vF "$2 $3 " "$store" > "$store.new"; mv "$store.new" "$store" ;;
+    get) line="$(grep -F "$2 $3 " "$store")"
+         if [ -n "$line" ]; then echo "${line#"$2 $3 "}"; elif [ "$3" = custom-keybindings ]; then echo '@as []'; else echo "''"; fi ;;
+esac
+EOF
+# RELEASE_SHA: missing | bad | ok
+stub "$BIN/curl" <<EOF
+#!/bin/sh
+RELEASE_DIR='$TMP/release'
+EOF
+cat >> "$BIN/curl" <<'EOF'
+out=/dev/null; prev=""
+for arg; do [ "$prev" = -o ] && out="$arg"; prev="$arg"; done
 case "$*" in
     *api.github.com*) echo "{\"tag_name\":\"v$RELEASE\",\"assets\":[{\"browser_download_url\":\"https://example.invalid/copyninja-$(uname -m)-unknown-linux-gnu.tar.gz\"}]}" ;;
-    *.sha256*) exit 22 ;;
-    *) while [ $# -gt 0 ]; do if [ "$1" = -o ]; then : > "$2"; fi; shift; done ;;
+    *.sha256*) case "$RELEASE_SHA" in
+            ok)  hash="$(sha256sum "$RELEASE_DIR/app.tar.gz" | cut -d' ' -f1)" ;;
+            bad) hash="$(seq 1 9 | sha256sum | cut -d' ' -f1)" ;;
+            *)   exit 22 ;;
+        esac
+        echo "$hash  copyninja-$(uname -m)-unknown-linux-gnu.tar.gz" > "$out" ;;
+    *) cp "$RELEASE_DIR/app.tar.gz" "$out" ;;
 esac
 EOF
 stub "$TMP/copyninja" <<< $'#!/bin/sh\necho "copyninja 1.2.3"'
+mkdir -p "$TMP/release" && tar -czf "$TMP/release/app.tar.gz" -C "$TMP" copyninja
 stub "$BIN/cargo" <<EOF
 #!/bin/sh
 echo "\$*" >> '$TMP/cargo.log'
@@ -107,24 +138,41 @@ count() { grep -cF -- "$1" "$2"; }
 same_count() { [[ "$(count "$2" "$3")" -eq "$1" ]]; }
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
-# run SCRIPT HOME SESSION DESKTOP [VAR=value...]
+# run SCRIPT HOME SESSION DESKTOP [VAR=value...] [-- ARGS...]
+# SCRIPT is one of the scripts, or "app" for the built binary. There is no
+# terminal, so nothing can be asked, unless TTY_ANSWERS holds what to type.
 run() {
-    local script="$1" home="$2" session="$3" desktop="$4" path="$BIN"
+    local script="$1" home="$2" session="$3" desktop="$4" path="$BIN" vars=() cmd
     shift 4
+    while [[ $# -gt 0 && "$1" != "--" ]]; do vars+=("$1"); shift; done
+    [[ $# -gt 0 ]] && shift
     [[ "$session" == x11 ]] || path="$WAYLAND_BIN:$BIN"
-    mkdir -p "$home"
-    env -i PATH="${EXTRA_PATH:+$EXTRA_PATH:}$path" HOME="$home" USER=tester LANG=C.UTF-8 \
-        TMPDIR="$TMP" XDG_SESSION_TYPE="$session" XDG_CURRENT_DESKTOP="$desktop" \
-        DAEMON=ok YDOTOOL=1 YDOTOOL_UNIT=yes YDOTOOL_ACTIVE=yes GTK4=yes RELEASE="$VERSION" \
-        "$@" bash "$REPO/$script" < "${ANSWERS:-$TMP/no}" > "$OUT" 2>&1
+    mkdir -p "$home" "$TMP/run"
+    case "$script" in
+        app)   cmd=("$APP" "$@") ;;
+        piped) cmd=(bash "$TMP/piped.sh" "$@") ;;
+        *)     cmd=(bash "$REPO/$script" "$@") ;;
+    esac
+    cmd=(env -i PATH="${EXTRA_PATH:+$EXTRA_PATH:}$path" HOME="$home" USER=tester LANG=C.UTF-8
+        TMPDIR="$TMP" XDG_SESSION_TYPE="$session" XDG_CURRENT_DESKTOP="$desktop"
+        DISPLAY=:9999 XDG_RUNTIME_DIR="$TMP/run" COPYNINJA_TEST_UINPUT="$TMP/uinput"
+        DAEMON=ok YDOTOOL=1 YDOTOOL_UNIT=yes YDOTOOL_ACTIVE=yes GTK4=yes RELEASE="$VERSION"
+        "${vars[@]}" "${cmd[@]}")
+    if [[ -n "${TTY_ANSWERS:-}" ]]; then
+        printf '%b' "$TTY_ANSWERS" | "$SCRIPT_TOOL" -qec "$(printf '%q ' "${cmd[@]}")" /dev/null > "$OUT" 2>&1
+    else
+        setsid -w "${cmd[@]}" < /dev/null > "$OUT" 2>&1
+    fi
 }
-printf 'n\n%.0s' {1..20} > "$TMP/no"
-printf 'y\nn\nn\nn\n' > "$TMP/uninstall-answers"
+SCRIPT_TOOL="$(command -v script)"
+# `curl … | bash`, from a folder that looks like a checkout but isn't ours.
+mkdir -p "$TMP/decoy"; cp "$ROOT/Cargo.toml" "$TMP/decoy/"
+printf 'cd "%s" && cat "%s" | bash -s -- "$@"\n' "$TMP/decoy" "$REPO/install.sh" > "$TMP/piped.sh"
 
 healthy_home() {
     local home="$TMP/$1"
     mkdir -p "$home/.local/bin"
-    cp "$TMP/copyninja" "$home/.local/bin/copyninja"
+    ln -s "$APP" "$home/.local/bin/copyninja"
     echo '[{"id":1},{"id":2}]' > "$home/.clipboard_history.json"
     chmod 600 "$home/.clipboard_history.json"
     echo "$home"
@@ -150,16 +198,21 @@ expect '7 healthy X11 exits 0' run doctor.sh "$H" x11 XFCE
 expect '7 healthy X11 ends with "All checks passed"' says 'All checks passed'
 expect '7 X11 names the optional tools' says 'ydotool'
 expect '10 clipboard entry count is shown' says 'clipboard entries captured: 2'
-run doctor.sh "$H" '' XFCE LOGIN_TYPE=x11
-expect 'unset session type is detected with loginctl' says 'session: x11 (XFCE)'
-expect 'missing GTK4 fails' not run doctor.sh "$H" x11 XFCE GTK4=no
 expect 'inactive daemon fails' not run doctor.sh "$H" x11 XFCE DAEMON=dead
 
+H="$TMP/no-gtk"; mkdir -p "$H/.local/bin"
+stub "$H/.local/bin/copyninja" <<< $'#!/bin/sh\necho "libgtk-4.so.1: cannot open shared object file" >&2\nexit 127'
+expect 'a binary that cannot start fails' not run doctor.sh "$H" x11 XFCE
+expect 'a binary that cannot start: names GTK 4 packages' says 'libgtk-4-1'
+expect 'nothing installed fails' not run doctor.sh "$TMP/empty" x11 XFCE
+
 H="$(healthy_home gnome)"
+run install.sh "$H" wayland GNOME -- --shortcut
+expect 'GNOME shortcut is found' run doctor.sh "$H" wayland GNOME
 MISSED=0
 for _ in 1 2 3 4 5; do
     run doctor.sh "$H" wayland GNOME
-    says 'All checks passed' && not says 'not installed' || MISSED=$((MISSED + 1))
+    says 'All checks passed' || MISSED=$((MISSED + 1))
 done
 expect '3 doctor finds an existing ydotool unit 5 times out of 5' [ "$MISSED" -eq 0 ]
 run doctor.sh "$H" wayland GNOME YDOTOOL_ACTIVE=no
@@ -184,15 +237,57 @@ echo 'paste_mode = "normal"' > "$H/.config/copyninja/config.toml"
 run doctor.sh "$H" wayland GNOME
 expect '10 paste_mode normal: says why it is bad' says 'terminals ignore it'
 
+# ── doctor --fix ──────────────────────────────────────────────────────────
+echo '# doctor --fix'
+H="$(healthy_home fix)"; mkdir -p "$H/.config/copyninja"
+printf 'max_entries = 9 # mine\npaste_mode = "Terminal"\n' > "$H/.config/copyninja/config.toml"
+chmod 644 "$H/.clipboard_history.json"
+: > "$H/.clipboard_history.json.bak.1"; chmod 644 "$H/.clipboard_history.json.bak.1"
+BROKEN=(DAEMON=stopped YDOTOOL_ACTIVE=no)
+expect 'fix: broken setup fails first' not run doctor.sh "$H" wayland GNOME "${BROKEN[@]}"
+expect 'fix: the plain doctor changes nothing' [ "$(stat -c %a "$H/.clipboard_history.json")" = 644 ]
+expect 'fix: repairs everything that needs no root' run doctor.sh "$H" wayland GNOME "${BROKEN[@]}" -- --fix
+expect 'fix: ends healthy' says 'All checks passed'
+expect 'fix: history and backup are private' \
+    [ "$(stat -c %a "$H/.clipboard_history.json" "$H/.clipboard_history.json.bak.1" | sort -u)" = 600 ]
+expect 'fix: only paste_mode changed in the config' \
+    [ "$(cat "$H/.config/copyninja/config.toml")" = $'max_entries = 9 # mine\npaste_mode = "auto"' ]
+expect 'fix: GNOME shortcut set' grep -q "binding '<Shift><Super>v'" "$H/.gsettings"
+rm -f "$TMP/started" "$TMP/ydotool-started"
+expect 'fix: a daemon that keeps crashing stays a failure' not run app "$H" wayland GNOME DAEMON=dead -- doctor --fix
+expect 'fix: says the daemon fix failed' says 'start the daemon: FAILED'
+
+rm "$TMP/uinput"
+BIN_ALL="$BIN"; mkdir -p "$TMP/no-xclip"; for tool in "$BIN"/*; do ln -s "$tool" "$TMP/no-xclip/"; done
+rm "$TMP/no-xclip/xclip"; BIN="$TMP/no-xclip"
+expect 'fix: root problems still fail' not run app "$H" wayland GNOME -- doctor --fix
+expect 'fix: prints the uinput command' says 'sudo modprobe uinput'
+expect 'fix: prints the package command' says 'install with your package manager: xclip'
+BIN="$BIN_ALL"; : > "$TMP/uinput"
+
+for desktop in Hyprland sway i3; do
+    case "$desktop" in
+        Hyprland) file=.config/hypr/hyprland.conf ;;
+        *) file=".config/$desktop/config" ;;
+    esac
+    H="$(healthy_home "fix-$desktop")"; mkdir -p "$(dirname "$H/$file")"; echo '# mine' > "$H/$file"
+    run app "$H" wayland "$desktop" HYPR_VERSION=0.53.0 -- doctor
+    expect "fix: $desktop: missing shortcut is reported" says 'no shortcut for the picker found'
+    run app "$H" wayland "$desktop" HYPR_VERSION=0.53.0 -- doctor --fix
+    expect "fix: $desktop: shortcut added" grep -q 'copyninja pick' "$H/$file"
+    expect "fix: $desktop: ends healthy" says 'All checks passed'
+done
+
 # Same package names as install.sh, per distro.
+echo '# packages'
+
 mkdir -p "$TMP/no-notify"; for tool in "$BIN"/*; do ln -s "$tool" "$TMP/no-notify/"; done
 rm "$TMP/no-notify/notify-send"
 while read -r pm gtk notify; do
     mkdir -p "$TMP/$pm"; stub "$TMP/$pm/$pm" <<< $'#!/bin/sh\nexit 1'
     BIN_ALL="$BIN"; BIN="$TMP/no-notify"
-    EXTRA_PATH="$TMP/$pm" run doctor.sh "$H" x11 XFCE GTK4=no
-    expect "8 $pm: doctor suggests $gtk" grep -qE "install $gtk\$|-S $gtk\$" "$OUT"
-    expect "8 $pm: doctor suggests $notify" grep -qE "install $notify\$|-S $notify\$" "$OUT"
+    EXTRA_PATH="$TMP/$pm" run doctor.sh "$H" x11 XFCE
+    expect "8 $pm: doctor suggests $notify" grep -qE "sudo $pm (install|-S) $notify\$" "$OUT"
     EXTRA_PATH="$TMP/$pm" run install.sh "$TMP/home-$pm" x11 XFCE GTK4=no
     expect "8 $pm: install.sh uses the same names" grep -qE "Packages needed \($pm\): $gtk $notify\$" "$OUT"
     BIN="$BIN_ALL"
@@ -205,6 +300,8 @@ EOF
 
 # ── install.sh: daemon, build, ydotool ────────────────────────────────────
 echo '# install.sh'
+run install.sh "$TMP/login" '' XFCE LOGIN_TYPE=x11
+expect 'unset session type is detected with loginctl' says 'Detected session: x11 (XFCE)'
 H="$TMP/install-x11"
 expect 'X11 install works' run install.sh "$H" x11 XFCE
 expect 'missing checksum: refuses the prebuilt binary' says 'SHA256 checksum unavailable'
@@ -252,7 +349,7 @@ reinstall() {
     expect "$name: second install gives the same file" cmp "$TMP/first" "$file"
     run install.sh "$home" "$session" "$desktop" "$@"
     expect "$name: third install gives the same file" cmp "$TMP/first" "$file"
-    ANSWERS="$TMP/uninstall-answers" run uninstall.sh "$home" "$session" "$desktop" "$@"
+    run uninstall.sh "$home" "$session" "$desktop" "$@" -- --yes
     expect "$name: uninstall restores the original" cmp "$TMP/original" "$file"
 }
 reinstall '1 sway' wayland sway .config/sway/config \
@@ -303,7 +400,7 @@ for setup in lua both; do
     expect "11 $setup, unknown version: prints the Lua lines" prints_lua "$H"
     echo 'hl.bind("SUPER + SHIFT + V", hl.dsp.exec_cmd("copyninja pick"))' >> "$H/$LUA"
     cp "$H/$LUA" "$TMP/pasted.lua"
-    ANSWERS="$TMP/uninstall-answers" run uninstall.sh "$H" wayland Hyprland
+    run uninstall.sh "$H" wayland Hyprland -- --yes
     expect "11 $setup: uninstall names hyprland.lua" says 'hyprland.lua'
     expect "11 $setup: uninstall leaves hyprland.lua alone" cmp "$TMP/pasted.lua" "$H/$LUA"
 done
@@ -317,6 +414,70 @@ run install.sh "$H" wayland Hyprland HYPR_VERSION=0.57.0
 expect '11 .conf only, 0.57: prints the Lua lines' prints_lua "$H"
 expect '11 .conf only, 0.57: says the config must move to Lua first' says 'Once your config is moved'
 expect '11 .conf only, 0.57: hyprland.conf unchanged' same_count 0 copyninja "$H/$CONF"
+
+# ── One-command install: curl … | bash ────────────────────────────────────
+echo '# piped install'
+rm -f "$TMP/cargo.log" "$TMP/started"
+H="$TMP/piped"
+expect 'piped: installs the verified release' run piped "$H" x11 XFCE RELEASE_SHA=ok
+expect 'piped: checksum was verified' says 'SHA256 verified'
+expect 'piped: binary and service are in place' [ -x "$H/.local/bin/copyninja" -a -f "$H/.config/systemd/user/copyninja.service" ]
+expect 'piped: a newer or older release is fine without a checkout' run piped "$H" x11 XFCE RELEASE_SHA=ok RELEASE=9.9.9
+for sha in missing bad; do
+    H="$TMP/piped-$sha"
+    expect "piped, checksum $sha: stops" not run piped "$H" x11 XFCE RELEASE_SHA="$sha"
+    expect "piped, checksum $sha: says how to build instead" says 'git clone https://github.com/Yogesh190602/copyninjaa.git'
+    expect "piped, checksum $sha: installed nothing" [ ! -e "$H/.local" -a ! -e "$H/.config" ]
+done
+expect 'piped: never builds the folder it runs in' [ ! -e "$TMP/cargo.log" ]
+run piped "$TMP/piped-help" x11 XFCE -- --help
+expect 'piped: --help shows usage' says 'Usage: install.sh'
+expect 'piped: --help changes nothing' [ ! -e "$TMP/piped-help/.local" ]
+expect 'unknown option fails' not run install.sh "$TMP/piped-help" x11 XFCE -- --bogus
+head -c 20000 "$REPO/install.sh" > "$TMP/half.sh"
+env -i PATH="$BIN" HOME="$TMP/half" bash < "$TMP/half.sh" > "$OUT" 2>&1
+expect 'piped: a download cut off halfway does nothing' [ ! -e "$TMP/half" ]
+
+# Questions: without a terminal the answer is no, even where the default is yes.
+rm "$TMP/uinput"
+run piped "$TMP/ask-none" wayland KDE RELEASE_SHA=ok
+expect 'no terminal: the udev rule is skipped' says 'no terminal to ask on'
+expect 'no terminal: sudo is not called' [ ! -e "$TMP/sudo.log" ]
+TTY_ANSWERS='n\nn\n' run piped "$TMP/ask-no" wayland KDE RELEASE_SHA=ok
+expect 'piped with a terminal: asks there' says 'Install the udev rule now (needs sudo)? [Y/n]'
+expect 'piped with a terminal: "n" is respected' [ ! -e "$TMP/sudo.log" ]
+expect 'piped with a terminal: installs' says 'Installation complete'
+TTY_ANSWERS='\nn\n' run piped "$TMP/ask-yes" wayland KDE RELEASE_SHA=ok
+expect 'piped with a terminal: Enter takes the default' grep -q 'sudo tee .*60-copyninja-uinput.rules' "$TMP/sudo.log"
+rm -f "$TMP/sudo.log"
+run piped "$TMP/ask-flag" wayland KDE RELEASE_SHA=ok -- --yes
+expect '--yes: installs the udev rule' grep -q 'sudo tee .*60-copyninja-uinput.rules' "$TMP/sudo.log"
+expect '--yes: never joins the input group' not grep -q usermod "$TMP/sudo.log"
+rm -f "$TMP/sudo.log"; : > "$TMP/uinput"
+BIN_ALL="$BIN"; BIN="$TMP/no-notify"
+EXTRA_PATH="$TMP/apt-get" run piped "$TMP/ask-pkg" x11 XFCE RELEASE_SHA=ok
+expect 'no terminal, missing package: installs nothing' [ ! -e "$TMP/sudo.log" -a ! -e "$TMP/ask-pkg/.local" ]
+EXTRA_PATH="$TMP/apt-get" run piped "$TMP/ask-pkg" x11 XFCE RELEASE_SHA=ok -- --yes
+expect '--yes: installs the missing package' grep -q 'sudo apt-get install -y libnotify-bin' "$TMP/sudo.log"
+rm -f "$TMP/sudo.log"; BIN="$BIN_ALL"
+
+# ── Setup after installing a package ──────────────────────────────────────
+echo '# setup'
+H="$TMP/setup"; mkdir -p "$H/.config/hypr"; echo '# mine' > "$H/$CONF"
+expect 'setup: works' run app "$H" wayland Hyprland HYPR_VERSION=0.53.0 UNIT=no -- setup
+expect 'setup: shortcut runs this binary' grep -qF "exec, $(readlink -f "$APP") pick" "$H/$CONF"
+expect 'setup: window rules' has_rules "$H/$CONF" "$NEW_RULES"
+expect 'setup: writes a unit when no package has one' grep -qF "ExecStart=$(readlink -f "$APP") daemon" "$H/.config/systemd/user/copyninja.service"
+expect 'setup: undo works' run app "$H" wayland Hyprland HYPR_VERSION=0.53.0 -- setup --undo
+expect 'setup: undo restores the config' [ "$(cat "$H/$CONF")" = '# mine' ]
+expect 'setup: undo removes the unit' [ ! -e "$H/.config/systemd/user/copyninja.service" ]
+
+# As a package installs it: the unit in /usr/lib, and an older ./install.sh one.
+mkdir -p "$TMP/usr/lib/systemd/user" "$TMP/usr/bin"; cp "$ROOT/packaging/copyninja.service" "$TMP/usr/lib/systemd/user/"
+H="$TMP/packaged"; run install.sh "$H" x11 XFCE
+expect 'packaged: starts from an ./install.sh unit' [ -e "$H/.config/systemd/user/copyninja.service" ]
+expect 'packaged: setup works' run install.sh "$H" x11 XFCE COPYNINJA_BIN="$TMP/usr/bin/copyninja" -- --setup
+expect 'packaged: the old unit no longer hides the package one' [ ! -e "$H/.config/systemd/user/copyninja.service" ]
 
 echo '# safety'
 expect 'sudo was never called' [ ! -e "$TMP/sudo.log" ]

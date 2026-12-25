@@ -20,4 +20,5 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: shellcheck install.sh doctor.sh uninstall.sh tests/scripts/installer_doctor_test.sh
+      - run: cargo build
       - run: bash tests/scripts/installer_doctor_test.sh
