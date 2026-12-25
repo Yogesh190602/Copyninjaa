@@ -30,6 +30,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo build
+      - run: bash tests/scripts/installer_doctor_test.sh
+      - run: bash tests/scripts/packaging_test.sh
 
   build:
     # Build on the oldest-supported Ubuntu to get the widest glibc compatibility.
@@ -44,7 +47,7 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -79,9 +82,18 @@ jobs:
         run: |
           cd "target/$TARGET/release"
           strip copyninja
+          # The extra files are for the AUR's copyninja-bin; install.sh only
+          # takes the program.
+          cp "$GITHUB_WORKSPACE"/{LICENSE,README.md,CHANGELOG.md,packaging/copyninja.service} .
           ARCHIVE="copyninja-$TARGET.tar.gz"
-          tar czf "$ARCHIVE" copyninja
+          tar czf "$ARCHIVE" copyninja LICENSE README.md CHANGELOG.md copyninja.service
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Build the .deb
+        run: |
+          mkdir dist
+          packaging/build-deb.sh "target/$TARGET/release/copyninja" dist
+          cd dist && for deb in *.deb; do sha256sum "$deb" > "$deb.sha256"; done
 
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
@@ -90,5 +102,7 @@ jobs:
           files: |
             target/${{ matrix.target }}/release/copyninja-${{ matrix.target }}.tar.gz
             target/${{ matrix.target }}/release/copyninja-${{ matrix.target }}.tar.gz.sha256
+            dist/*.deb
+            dist/*.deb.sha256
           generate_release_notes: true
           fail_on_unmatched_files: true

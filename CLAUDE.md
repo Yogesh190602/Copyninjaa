@@ -14,6 +14,7 @@ cargo test                # Run all unit tests
 cargo clippy              # Lint
 cargo fmt                 # Format
 cargo test <test_name>    # Run a single test by name
+bash tests/scripts/installer_doctor_test.sh   # Script tests in a sandbox (after cargo build)
 ./install.sh              # Build + install binary + systemd service + keybinding
 ./uninstall.sh            # Remove everything
 ```
@@ -38,6 +39,12 @@ Two-process model invoked via clap subcommands in `main.rs`:
 
 - **Sync** (`src/sync.rs`): File-based cross-device sync. `Storage` publishes each change (copy, pin, delete, clear) to the sync folder as it happens; the daemon's watcher thread imports entries, images and timestamped tombstones from other devices (newest change wins), prunes to `max_entries`, and trims the shared folder.
 
+- **Doctor** (`src/doctor.rs`): all health checks, as `Check` values with an optional `Fix`. `--fix` never runs sudo; checks whose advice needs root are marked `needs_root` and printed. `doctor.sh` only wraps it.
+
+- **Setup** (`src/setup.rs`): embeds `install.sh` and `uninstall.sh` and runs their per-user steps (`--setup`, `--shortcut`), so packages, the doctor and the installer share one implementation. `packaging/copyninja.service` must match the unit in `install.sh` (a test checks it).
+
+- **Source app** (`src/daemon/source.rs`): the focused window for `ignore_apps`, via hyprctl, swaymsg or xdotool. Returns None for native windows on GNOME/KDE Wayland.
+
 ## Key Design Decisions
 
 - Storage is a global singleton (`OnceLock`) initialized in `main.rs` after CLI parsing
@@ -47,3 +54,5 @@ Two-process model invoked via clap subcommands in `main.rs`:
 - Legacy JSON format support: `ClipEntry` has both `content: Option<ClipContent>` and old `text`/`preview` fields (still read, no longer written)
 - Config is read at startup: the picker re-reads it on every launch, the daemon needs a restart. Bad keys are skipped individually and reported as warnings once the logger is up
 - RUST_LOG env var overrides the config `log_level`
+- Pausing is a file next to the history (`.clipboard_history.paused`), checked before the clipboard is read and again before storing; an unreadable file counts as paused
+- `max_age_days` is applied by `Storage::expire` (once a minute, and when the picker opens), which also replaces the backups; sync imports skip clips that are too old

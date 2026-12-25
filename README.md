@@ -4,6 +4,130 @@ A lightweight clipboard history manager for Linux desktops (Wayland & X11). Prov
 
 Supports **text and images**, **cross-device sync**, and a **runtime config file**.
 
+## Installation
+
+| Distro | Install |
+|--------|---------|
+| **Any** (Arch, Fedora, openSUSE, Debian, Ubuntu, …) | the one-line install below |
+| **Debian 12+, Ubuntu 22.04+** | the `.deb` from the [latest release](https://github.com/Yogesh190602/Copyninjaa/releases/latest) |
+| **Arch** | the one-line install; AUR packages are prepared in [`packaging/aur`](packaging/aur) but not published yet |
+
+### One line, any distro
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Yogesh190602/copyninjaa/main/install.sh | bash
+```
+
+Run it as your normal user. It installs the latest release to `~/.local/bin`, starts the daemon and sets the Super+Shift+V shortcut. It asks before installing missing packages (`pacman`, `apt`, `dnf` or `zypper`) or changing anything that needs `sudo`; without a terminal to ask on, it skips those. To agree up front, or to see the options:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Yogesh190602/copyninjaa/main/install.sh | bash -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/Yogesh190602/copyninjaa/main/install.sh | bash -s -- --help
+```
+
+### Debian and Ubuntu package
+
+Download the `.deb` for your machine (`amd64` or `arm64`), then:
+
+```bash
+sudo apt install ./copyninja_*.deb
+copyninja setup        # as your normal user: service, shortcut, window rules
+```
+
+On GNOME and KDE Wayland, run `copyninja doctor --fix` afterwards: auto-paste needs access to `/dev/uinput`, and it prints the command for that. Some Debian releases have no `ydotool` package; there, clips on GNOME and KDE Wayland are copied but not pasted automatically.
+
+### From source
+
+```bash
+git clone https://github.com/Yogesh190602/copyninjaa.git
+cd copyninjaa
+./install.sh
+```
+
+What `install.sh` does:
+1. **Acquire the binary** — tries to download a prebuilt binary from the latest [GitHub Release](https://github.com/Yogesh190602/Copyninjaa/releases) matching your architecture (`x86_64` / `aarch64`), and installs it only after its SHA256 file verifies. In a checkout it builds from source instead when the release is another version or unusable (force that with `COPYNINJA_BUILD_FROM_SOURCE=1 ./install.sh`); without a checkout it stops and says so.
+2. Install to `~/.local/bin/copyninja`
+3. Set up the systemd user service (starts at login on every desktop, including plain Hyprland/Sway/i3)
+4. Configure the Super+Shift+V keybinding for your DE. KDE Plasma displays exact manual steps because its global shortcut storage varies between Plasma versions and existing custom shortcuts. When Hyprland is configured in Lua (`hyprland.lua` on 0.55+, always on 0.57+), it prints the lines to paste instead of editing your code.
+5. On **Wayland**, offer to install a udev rule giving your desktop session write access to `/dev/uinput`, which `ydotool` needs to send the paste keystroke. This grants access to `/dev/uinput` only; the old approach of joining the `input` group would let every program read all keyboards, so it's only offered as a fallback.
+6. If an older version of the installer created `~/.config/copyninja/config.toml` on GNOME Wayland with `paste_mode = "terminal"`, switch it to `"auto"` (see [Paste mode](#paste-mode) below). A config you wrote or edited yourself is left alone.
+
+### Update
+
+Run the same install command again. It replaces the program in place, even while the daemon is running, restarts the daemon and keeps your history, config and shortcut. After updating a package, restart the daemon: `systemctl --user restart copyninja`.
+
+### Uninstall
+
+```bash
+./uninstall.sh                                        # from a checkout, or:
+curl -fsSL https://raw.githubusercontent.com/Yogesh190602/copyninjaa/main/uninstall.sh | bash
+
+copyninja setup --undo && sudo apt remove copyninja   # the package
+```
+
+### Dependencies
+
+The installer and the packages take care of these.
+
+| Package | Purpose | Arch Linux |
+|---------|---------|------------|
+| `gtk4` | UI framework | `sudo pacman -S gtk4` |
+| `wl-clipboard` | Wayland clipboard access | `sudo pacman -S wl-clipboard` |
+| `wtype` | Wayland auto-paste | `sudo pacman -S wtype` |
+| `xclip` | X11 clipboard access | `sudo pacman -S xclip` |
+| `xdotool` | X11 auto-paste | `sudo pacman -S xdotool` |
+| `ydotool` | GNOME Wayland auto-paste | `sudo pacman -S ydotool` |
+| `libnotify` | Notifications | `sudo pacman -S libnotify` |
+| `rustup` | Rust toolchain (only to build from source, Rust 1.89+) | `sudo pacman -S rustup && rustup default stable` |
+
+## Health check
+
+If something doesn't work, start here:
+
+```bash
+copyninja doctor          # check, and explain each problem
+copyninja doctor --fix    # also repair what doesn't need root
+```
+
+It checks the daemon, config, shortcut, auto-paste, required tools and history file permissions, and exits with 1 when something failed. `--fix` starts and enables the services, makes the history private, sets a bad `paste_mode` back to `"auto"` and adds a missing shortcut. It never runs `sudo`: commands that need root are printed for you to run. (`./doctor.sh` in a checkout runs the same checks.)
+
+## Privacy
+
+CopyNinja has no network access of its own, and history and images are readable only by you, but they are **not encrypted**. Copies that password managers mark as secret (KeePassXC, KDE Wallet) are never stored.
+
+**Pause.** Nothing is recorded until you resume, not even after a restart. The picker shows a notice with a Resume button.
+
+```bash
+copyninja pause           # until you resume
+copyninja pause 30        # for 30 minutes
+copyninja resume
+```
+
+**Delete old clips.** Off by default; pinned clips are kept. The time counts from when a clip was last copied or unpinned.
+
+```toml
+max_age_days = 7
+```
+
+**Ignore apps.** Copies made while one of these apps is focused are not even read:
+
+```toml
+ignore_apps = ["KeePassXC", "signal"]
+```
+
+Use the window class or app ID, in any case; for names like `org.keepassxc.KeePassXC` the last part is enough. `hyprctl activewindow`, `swaymsg -t get_tree` or `xdotool getactivewindow getwindowclassname` shows it. The clipboard doesn't say which app a copy comes from, so this goes by the focused window and **only works where that is visible**:
+
+| Desktop | `ignore_apps` |
+|---------|---------------|
+| Hyprland, Sway, any X11 session | Works |
+| GNOME Wayland, KDE Wayland, other Wayland compositors | **Does not work** for native Wayland apps: the desktop hides which window is focused, so their copies are stored as usual. Only apps running through XWayland can be recognized. Use `copyninja pause` instead |
+
+A copy made by an app in the background, or right before switching windows, counts for the window that is focused at that moment.
+
+**With sync:** ignored and paused copies are never written to the shared folder. While paused, a device takes in no new clips from the others (deletions still arrive) and catches up within a minute of resuming. Clips that get too old are also removed from the shared folder, but other devices keep their copy until their own `max_age_days` says otherwise, so set the same value everywhere. `ignore_apps` likewise applies to the device where the copy is made.
+
+Restart the daemon after changing these settings: `systemctl --user restart copyninja`.
+
 ## Features
 
 - **Clipboard monitoring** — event-driven everywhere: `wl-paste --watch` on wlroots compositors and KDE, X11 change notifications (XFixes) on X11 and on GNOME Wayland through XWayland. No polling, so it costs nothing while idle
@@ -16,7 +140,7 @@ Supports **text and images**, **cross-device sync**, and a **runtime config file
 - **Deduplication** — duplicate content is moved to the top, not stored twice
 - **Cross-device sync** — optional file-based sync via Syncthing, Nextcloud, or any cloud folder
 - **Crash recovery** — automatic backup rotation, recovers from corrupt history files
-- **Private by default** — history and images are readable only by you; copies marked secret by password managers (KeePassXC, KDE Wallet) are never stored
+- **Private by default** — history and images are readable only by you; copies marked secret by password managers (KeePassXC, KDE Wallet) are never stored. [Pause recording](#privacy), delete old clips automatically, or ignore apps
 - **Runtime config** — TOML config file, no rebuild needed to change settings; a bad setting is skipped with a warning instead of resetting everything
 - **Multi-DE support** — GNOME, KDE, Hyprland, Sway, i3, and more
 - **Systemd integration** — auto-starts on login, restarts on failure
@@ -45,48 +169,6 @@ Daemon (copyninja daemon)             Picker (copyninja pick)
 | 5 | `ydotool type` | Last resort, only for single-line plain-ASCII text and never into terminals (typing a newline would run a command) |
 | 6 | Copy-only + notification | If all tools unavailable |
 
-## Installation
-
-### Dependencies
-
-| Package | Purpose | Arch Linux |
-|---------|---------|------------|
-| `gtk4` | UI framework | `sudo pacman -S gtk4` |
-| `wl-clipboard` | Wayland clipboard access | `sudo pacman -S wl-clipboard` |
-| `wtype` | Wayland auto-paste | `sudo pacman -S wtype` |
-| `xclip` | X11 clipboard access | `sudo pacman -S xclip` |
-| `xdotool` | X11 auto-paste | `sudo pacman -S xdotool` |
-| `ydotool` | GNOME Wayland auto-paste | `sudo pacman -S ydotool` |
-| `libnotify` | Notifications | `sudo pacman -S libnotify` |
-| `rustup` | Rust toolchain (only to build from source, Rust 1.89+) | `sudo pacman -S rustup && rustup default stable` |
-
-`install.sh` detects `pacman`, `apt`, `dnf` and `zypper` and offers to install whatever is missing under the right package names.
-
-### Install
-
-```bash
-cd copyninjaa
-./install.sh
-```
-
-This will:
-1. **Acquire the binary** — tries to download a prebuilt binary from the latest [GitHub Release](https://github.com/Yogesh190602/Copyninjaa/releases) matching your architecture (`x86_64` / `aarch64`), but only if that release is the same version as your checkout. It installs a prebuilt binary only after its SHA256 file verifies; otherwise it builds this checkout from source. Force a source build with `COPYNINJA_BUILD_FROM_SOURCE=1 ./install.sh`.
-2. Install to `~/.local/bin/copyninja`
-3. Set up the systemd user service (starts at login on every desktop, including plain Hyprland/Sway/i3)
-4. Configure the Super+Shift+V keybinding for your DE. KDE Plasma displays exact manual steps because its global shortcut storage varies between Plasma versions and existing custom shortcuts. When Hyprland is configured in Lua (`hyprland.lua` on 0.55+, always on 0.57+), it prints the lines to paste instead of editing your code.
-5. On **Wayland**, offer to install a udev rule giving your desktop session write access to `/dev/uinput`, which `ydotool` needs to send the paste keystroke. This grants access to `/dev/uinput` only; the old approach of joining the `input` group would let every program read all keyboards, so it's only offered as a fallback.
-6. If an older version of the installer created `~/.config/copyninja/config.toml` on GNOME Wayland with `paste_mode = "terminal"`, switch it to `"auto"` (see [Paste mode](#paste-mode) below). A config you wrote or edited yourself is left alone.
-
-### Update
-
-Pull the new code and run `./install.sh` again. It replaces the installed binary in place, even while the daemon is running, restarts the daemon and keeps your history, config and keybinding. There's no need to uninstall first.
-
-### Uninstall
-
-```bash
-./uninstall.sh
-```
-
 ## Usage
 
 The daemon starts automatically on login. Open the picker with **Super+Shift+V**.
@@ -112,18 +194,8 @@ systemctl --user status copyninja       # Check daemon status
 systemctl --user restart copyninja      # Restart daemon
 journalctl --user -u copyninja -f       # Live logs
 copyninja --version                      # Show version
-./doctor.sh                              # Installation health check
+copyninja doctor                         # Installation health check
 ```
-
-### Health check
-
-If auto-paste silently fails or something seems off, run the bundled diagnostic:
-
-```bash
-./doctor.sh
-```
-
-It verifies: binary presence, daemon status, config file problems, GTK4 and notification runtime requirements, session-required clipboard tools, Wayland paste fallbacks, `/dev/uinput` access, and history file permissions. Missing required items produce a non-zero exit status; optional tools are notes. `ydotool` 0.1.x does not require a daemon, while 1.x is checked for a running `ydotoold`.
 
 ### D-Bus Interface
 
@@ -145,6 +217,8 @@ auto_paste = true         # Auto-paste after selecting an entry
 paste_mode = "auto"       # Paste shortcut: "auto", "terminal", or "normal"
 max_image_size_mb = 10    # Larger images are not saved
 max_text_size_kb = 1024   # Larger text is not saved
+max_age_days = 0          # Delete unpinned clips after this many days (0 = never)
+ignore_apps = []          # Don't store copies from these apps, see Privacy
 
 # Optional: cross-device sync
 [sync]
@@ -152,7 +226,7 @@ enabled = false
 sync_dir = ""             # e.g. "~/Syncthing/copyninja"
 ```
 
-`~` is expanded in paths. A setting with a bad value or an unknown name is skipped (the rest still applies) and reported in the daemon log (`journalctl --user -u copyninja`) and by `./doctor.sh`. The picker reads the config each time it opens; restart the daemon after changing settings it uses (`max_entries`, `history_file`, sync, …).
+`~` is expanded in paths. A setting with a bad value or an unknown name is skipped (the rest still applies) and reported in the daemon log (`journalctl --user -u copyninja`) and by `copyninja doctor`. The picker reads the config each time it opens; restart the daemon after changing settings it uses (`max_entries`, `history_file`, sync, …).
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -244,7 +318,7 @@ Instead it pastes with **`Shift+Insert`**, which works in both:
 
 Images always paste with `Ctrl+V`, the only shortcut that pastes image data.
 
-Leave `paste_mode = "auto"` on GNOME. Older versions of `install.sh` set `"terminal"` there, which sends `Ctrl+Shift+V` and doesn't paste into text editors and other GTK apps; re-running `./install.sh` switches that generated config back to `"auto"`, and `./doctor.sh` tells you if a mode other than `"auto"` is set.
+Leave `paste_mode = "auto"` on GNOME. Older versions of `install.sh` set `"terminal"` there, which sends `Ctrl+Shift+V` and doesn't paste into text editors and other GTK apps; re-running `./install.sh` switches that generated config back to `"auto"`, and `copyninja doctor` tells you if a mode other than `"auto"` is set.
 
 On **wlroots compositors** (Hyprland, Sway) and **X11 sessions**, the focused window is detected, so `"auto"` uses `Ctrl+V` or `Ctrl+Shift+V` as appropriate.
 
@@ -288,7 +362,9 @@ CopyNinja supports syncing clipboard history across machines using any file-sync
 ```
 copyninjaa/
 ├── src/
-│   ├── main.rs              # CLI entry point (daemon/pick/themes subcommands)
+│   ├── main.rs              # CLI entry point
+│   ├── doctor.rs             # `copyninja doctor`: checks and --fix
+│   ├── setup.rs              # `copyninja setup`: runs the embedded install.sh
 │   ├── config.rs             # TOML config loading with defaults
 │   ├── content.rs            # ClipContent enum (Text/Image)
 │   ├── storage.rs            # History storage, backup rotation, dedup, pruning
@@ -297,6 +373,7 @@ copyninjaa/
 │   ├── daemon/
 │   │   ├── mod.rs            # Daemon orchestration + retry loop
 │   │   ├── session.rs        # Wayland/X11 session detection
+│   │   ├── source.rs         # Focused app, for ignore_apps
 │   │   ├── wayland.rs        # wl-paste --watch + MIME type detection
 │   │   ├── x11.rs            # XFixes change events + xclip reads + MIME type detection
 │   │   └── dbus.rs           # D-Bus service
@@ -308,7 +385,9 @@ copyninjaa/
 │       └── css.rs            # Stylesheet generated from the theme
 ├── Cargo.toml
 ├── CHANGELOG.md
+├── packaging/               # systemd unit, .deb and AUR files
 ├── install.sh
+├── doctor.sh
 └── uninstall.sh
 ```
 
@@ -317,16 +396,18 @@ copyninjaa/
 ```bash
 cargo build --release        # Build
 cargo test                   # Run the unit tests
+cargo build && bash tests/scripts/installer_doctor_test.sh   # Script tests, in a sandbox
+bash tests/scripts/packaging_test.sh                         # Packaging tests
 cargo clippy                 # Lint
 cargo fmt                    # Format
 ```
 
-Release binaries are built by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag is pushed.
+Release binaries and `.deb` packages are built by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag is pushed. Afterwards, `updpkgsums` fills in the checksums of the AUR packages.
 
 ## Known Limitations
 
 - **GNOME Wayland window detection** — the focused window can't be identified without a shell extension, so auto-paste uses `Shift+Insert` there and also sets the primary selection. An app that doesn't paste on `Shift+Insert` needs `paste_mode = "normal"` (or `"terminal"`). See [Paste mode](#paste-mode) for details.
-- **GNOME/KDE Wayland auto-paste** — requires write access to `/dev/uinput`. ydotool 1.x also requires a running daemon; 0.1.x (used by Debian/Ubuntu) uses uinput directly. `install.sh` sets up udev access and enables `ydotool.service` when the unit exists. If auto-paste still shows "Auto-paste is unavailable", run `./doctor.sh`; if you used the `input` group fallback, log out and back in.
+- **GNOME/KDE Wayland auto-paste** — requires write access to `/dev/uinput`. ydotool 1.x also requires a running daemon; 0.1.x (used by Debian/Ubuntu) uses uinput directly. `install.sh` sets up udev access and enables `ydotool.service` when the unit exists. If auto-paste still shows "Auto-paste is unavailable", run `copyninja doctor`; if you used the `input` group fallback, log out and back in.
 - **Image auto-paste** — always fires `Ctrl+V` regardless of `paste_mode`, since `Ctrl+Shift+V` and `Shift+Insert` never paste images in any common app. Pasting works in browsers, image editors (GIMP, Inkscape), document apps (LibreOffice), etc. Terminals cannot accept image paste.
 - **File-manager image copy** — Ctrl+C on an image file in Nautilus/Files/Nemo/Thunar/Dolphin puts a file URI in the clipboard, not image bytes. CopyNinja detects this, reads the file, and stores it as a proper image entry.
 - **Sync and `max_entries`** — each device trims the shared folder to its own `max_entries`, so use the same limit on every synced device

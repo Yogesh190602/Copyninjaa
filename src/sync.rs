@@ -123,6 +123,15 @@ fn remove_shared_entry(sync_dir: &Path, hash: &str) {
     }
 }
 
+/// Remove a clip that got too old from the sync folder, unless another device
+/// has copied it again since. No tombstone: other devices decide for themselves.
+pub fn remove_expired(sync_dir: &Path, entry: &ClipEntry) {
+    let shared = read_entry(&entry_file(sync_dir, &entry.hash));
+    if shared.is_some_and(|shared| shared.modified() <= entry.modified()) {
+        remove_shared_entry(sync_dir, &entry.hash);
+    }
+}
+
 fn read_tombstone_time(path: &Path) -> Option<f64> {
     let content = fs::read_to_string(path).ok()?;
     content.trim().parse::<f64>().ok().or_else(|| {
@@ -244,6 +253,9 @@ pub fn import_from_sync_dir(storage: &Storage, sync_dir: &Path) {
     let is_deleted =
         |hash: &str, modified: f64| tombstones.get(hash).is_some_and(|&t| t >= modified);
 
+    // While paused no new clips come in, but deletions and pins still apply.
+    let paused = storage.paused().is_some();
+
     let result = storage.update_if(|history| {
         let before = fingerprint(history);
 
@@ -270,6 +282,7 @@ pub fn import_from_sync_dir(storage: &Storage, sync_dir: &Path) {
                         local.pinned = r.pinned;
                     }
                 }
+                None if paused || storage.too_old(r) => {}
                 None => {
                     let mut entry = r.clone();
                     if let ClipContent::Image { mime, .. } = r.resolved_content() {
@@ -344,7 +357,9 @@ fn collect_garbage(
 
     for r in remote {
         let deleted = tombstones.get(&r.hash).is_some_and(|&t| t >= r.modified());
-        let expired = !r.pinned && !local.contains(r.hash.as_str()) && r.modified() < oldest_kept;
+        let expired = !r.pinned
+            && !local.contains(r.hash.as_str())
+            && (r.modified() < oldest_kept || storage.too_old(r));
         if deleted || expired {
             remove_shared_entry(sync_dir, &r.hash);
         }
@@ -414,11 +429,24 @@ pub fn start_watcher(storage: &'static Storage) {
         info!("Sync watcher active on {}", sync_dir.display());
 
         // Debounce: wait for changes, then import after a short delay
-        while rx.recv().is_ok() {
-            std::thread::sleep(Duration::from_millis(500));
-            while rx.try_recv().is_ok() {}
-
-            debug!("Sync dir changed, importing");
+        let mut was_paused = storage.paused().is_some();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    while rx.try_recv().is_ok() {}
+                    debug!("Sync dir changed, importing");
+                }
+                // Catch up with what arrived during a pause that has ended.
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let paused = storage.paused().is_some();
+                    if !std::mem::replace(&mut was_paused, paused) || paused {
+                        continue;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            was_paused = storage.paused().is_some();
             import_from_sync_dir(storage, &sync_dir);
         }
     });
@@ -656,5 +684,69 @@ mod tests {
         assert!(!is_valid_hash("../../etc/pw"));
         assert!(!is_valid_hash("ABCDEF123456"));
         assert!(!is_valid_hash("abc"));
+    }
+
+    #[test]
+    fn a_paused_device_shares_nothing_and_takes_in_no_new_clips() {
+        let d = two_devices(5);
+        d.a.process_text("shared");
+        import_from_sync_dir(&d.b, &d.sync);
+
+        d.b.pause(None).unwrap();
+        d.b.process_text("private");
+        assert!(!entry_file(&d.sync, &get_hash("private")).exists());
+
+        d.a.process_text("from a");
+        import_from_sync_dir(&d.b, &d.sync);
+        assert_eq!(texts(&d.b), ["shared"]);
+        assert!(entry_file(&d.sync, &get_hash("from a")).exists());
+
+        d.a.delete(&get_hash("shared"));
+        import_from_sync_dir(&d.b, &d.sync);
+        assert!(texts(&d.b).is_empty(), "deletions still arrive");
+
+        d.b.resume().unwrap();
+        import_from_sync_dir(&d.b, &d.sync);
+        assert_eq!(texts(&d.b), ["from a"], "caught up after resuming");
+    }
+
+    #[test]
+    fn expired_clips_leave_the_folder_and_do_not_come_back() {
+        let mut d = two_devices(5);
+        d.a.max_age_secs = Some(7.0 * 86400.0);
+        for text in ["old", "new"] {
+            d.a.process_text(text);
+        }
+        import_from_sync_dir(&d.b, &d.sync);
+        for (s, shared) in [(&d.a, true), (&d.b, false)] {
+            s.update(|h| {
+                let e = h.iter_mut().find(|e| e.hash == get_hash("old")).unwrap();
+                e.time -= 8.0 * 86400.0;
+                e.updated = e.time;
+                if shared {
+                    let json = serde_json::to_vec(e).unwrap();
+                    write_file(&entry_file(&d.sync, &e.hash), &json).unwrap();
+                }
+            })
+            .unwrap();
+        }
+
+        d.a.expire();
+        assert_eq!(texts(&d.a), ["new"]);
+        assert!(!entry_file(&d.sync, &get_hash("old")).exists());
+
+        // The other device has no age limit: it keeps the clip, and sharing
+        // it again (as it does at startup) doesn't bring it back here.
+        import_from_sync_dir(&d.b, &d.sync);
+        assert_eq!(texts(&d.b), ["new", "old"]);
+        export_to_sync_dir(&d.b, &d.sync);
+        import_from_sync_dir(&d.a, &d.sync);
+        assert_eq!(texts(&d.a), ["new"]);
+        assert!(!entry_file(&d.sync, &get_hash("old")).exists());
+
+        // Copied again elsewhere, it is a new clip.
+        d.b.process_text("old");
+        import_from_sync_dir(&d.a, &d.sync);
+        assert_eq!(texts(&d.a), ["old", "new"]);
     }
 }

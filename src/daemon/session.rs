@@ -32,7 +32,12 @@ static IMPORTED: Mutex<Vars> = Mutex::new(Vec::new());
 
 /// A command with the discovered display variables applied.
 pub fn command(program: &str) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(program);
+    std_command(program).into()
+}
+
+/// The same for code that isn't async.
+pub fn std_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
     for (key, value) in IMPORTED.lock().unwrap().iter() {
         cmd.env(key, value);
     }
@@ -89,7 +94,7 @@ pub fn detect() -> SessionType {
     detect_from_processes().unwrap_or(SessionType::Unknown)
 }
 
-fn uid() -> Option<u32> {
+pub fn uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 

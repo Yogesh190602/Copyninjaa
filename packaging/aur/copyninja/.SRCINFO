@@ -1,0 +1,22 @@
+pkgbase = copyninja
+	pkgdesc = Clipboard history manager for Wayland and X11 with a GTK4 picker, themes and sync
+	pkgver = 1.3.0
+	pkgrel = 1
+	url = https://github.com/Yogesh190602/Copyninjaa
+	install = copyninja.install
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	depends = bash
+	depends = gtk4
+	depends = libnotify
+	depends = wl-clipboard
+	depends = wtype
+	depends = xclip
+	depends = xdotool
+	depends = ydotool
+	source = copyninja-1.3.0.tar.gz::https://github.com/Yogesh190602/Copyninjaa/archive/refs/tags/v1.3.0.tar.gz
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+
+pkgname = copyninja

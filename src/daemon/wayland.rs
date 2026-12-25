@@ -1,4 +1,4 @@
-use super::{blocking, is_secret, session};
+use super::{blocking, is_secret, session, skip_capture};
 use crate::content::IMAGE_MIMES;
 use anyhow::{bail, Result};
 use log::{debug, error, info};
@@ -49,6 +49,10 @@ pub async fn start() -> Result<()> {
 
 /// Detect available MIME types and fetch the best one.
 async fn fetch_and_store() {
+    if skip_capture().await {
+        return;
+    }
+
     // Check what MIME types are available
     let types = match list_mime_types().await {
         Some(t) => t,

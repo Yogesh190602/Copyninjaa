@@ -104,6 +104,29 @@ pub fn make_preview(text: &str) -> String {
     out.chars().take(PREVIEW_CHARS).collect()
 }
 
+/// How long recording is paused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pause {
+    /// Until this time (seconds since the epoch).
+    Until(f64),
+    Indefinitely,
+}
+
+impl std::fmt::Display for Pause {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Pause::Until(time) = self else {
+            return write!(f, "until you resume it");
+        };
+        let format = if time - now() < 12.0 * 3600.0 {
+            "%H:%M"
+        } else {
+            "%Y-%m-%d %H:%M"
+        };
+        let time = glib::DateTime::from_unix_local(*time as i64).and_then(|t| t.format(format));
+        write!(f, "until {}", time.as_deref().unwrap_or("later"))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Storage {
     pub history_path: PathBuf,
@@ -112,6 +135,10 @@ pub struct Storage {
     pub image_dir: PathBuf,
     pub max_image_bytes: usize,
     pub max_text_bytes: usize,
+    /// Delete unpinned clips older than this, if set.
+    pub max_age_secs: Option<f64>,
+    /// Apps whose copies the daemon doesn't store.
+    pub ignore_apps: Vec<String>,
     /// Where to publish changes for cross-device sync, if enabled.
     pub sync_dir: Option<PathBuf>,
 }
@@ -125,6 +152,9 @@ impl Storage {
             image_dir: config.image_dir.clone(),
             max_image_bytes: config.max_image_size_mb as usize * 1024 * 1024,
             max_text_bytes: config.max_text_size_kb as usize * 1024,
+            max_age_secs: (config.max_age_days > 0)
+                .then(|| f64::from(config.max_age_days) * 24.0 * 3600.0),
+            ignore_apps: config.ignore_apps.clone(),
             sync_dir: config.sync_dir(),
         };
         storage.ensure_image_dir();
@@ -206,7 +236,7 @@ impl Storage {
     }
 
     pub fn process_text(&self, text: &str) {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || self.paused().is_some() {
             return;
         }
         if text.len() > self.max_text_bytes {
@@ -242,7 +272,7 @@ impl Storage {
 
     /// Process image data from clipboard — save to file, add to history.
     pub fn process_image(&self, data: &[u8], mime: &str) {
-        if data.is_empty() {
+        if data.is_empty() || self.paused().is_some() {
             return;
         }
         if data.len() > self.max_image_bytes {
@@ -375,6 +405,102 @@ impl Storage {
                 0
             }
         }
+    }
+
+    fn pause_path(&self) -> PathBuf {
+        self.history_path.with_extension("paused")
+    }
+
+    /// Stop recording for some minutes, or until `resume`. It is a file next
+    /// to the history, so the daemon and the picker see it at once and it
+    /// survives a restart.
+    pub fn pause(&self, minutes: Option<u32>) -> Result<Pause> {
+        let pause = match minutes {
+            Some(minutes) => Pause::Until(now() + f64::from(minutes) * 60.0),
+            None => Pause::Indefinitely,
+        };
+        let content = match pause {
+            Pause::Until(time) => time.to_string(),
+            Pause::Indefinitely => "until resumed".to_string(),
+        };
+        write_private(&self.pause_path(), content.as_bytes())?;
+        Ok(pause)
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        match fs::remove_file(self.pause_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether recording is paused. A file that makes no sense counts as
+    /// paused: recording by mistake would be worse.
+    pub fn paused(&self) -> Option<Pause> {
+        Self::pause_state(&self.history_path)
+    }
+
+    /// The same, for a history file nothing has been set up for.
+    pub fn pause_state(history_path: &Path) -> Option<Pause> {
+        match fs::read_to_string(history_path.with_extension("paused")) {
+            Ok(content) => match content.trim().parse::<f64>() {
+                Ok(time) if time <= now() => None,
+                Ok(time) if time.is_finite() => Some(Pause::Until(time)),
+                _ => Some(Pause::Indefinitely),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(Pause::Indefinitely),
+        }
+    }
+
+    /// True if `max_age_days` says this clip should be gone.
+    pub(crate) fn too_old(&self, entry: &ClipEntry) -> bool {
+        self.max_age_secs
+            .is_some_and(|max| !entry.pinned && entry.modified() < now() - max)
+    }
+
+    /// Delete the clips that are too old, here and in the sync folder. Other
+    /// devices keep theirs for as long as their own setting says.
+    pub fn expire(&self) {
+        if self.max_age_secs.is_none() {
+            return;
+        }
+        let result = self.update_if(|history| {
+            let (expired, kept): (Vec<_>, Vec<_>) =
+                history.drain(..).partition(|e| self.too_old(e));
+            *history = kept;
+            for entry in &expired {
+                self.remove_entry_files(entry);
+            }
+            let changed = !expired.is_empty();
+            (expired, changed)
+        });
+        match result {
+            Ok(expired) if !expired.is_empty() => {
+                log::info!("Deleted {} clips older than max_age_days", expired.len());
+                // The backups still hold them.
+                if let Err(e) = self.reset_backups() {
+                    log::error!("Failed to replace the history backups: {}", e);
+                }
+                if let Some(dir) = &self.sync_dir {
+                    for entry in &expired {
+                        crate::sync::remove_expired(dir, entry);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::error!("Failed to save history: {}", e),
+        }
+    }
+
+    /// Replace all backups with one of the current history.
+    fn reset_backups(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        for n in 1..=self.max_backups {
+            let _ = fs::remove_file(backup_path(&self.history_path, n));
+        }
+        rotate_backups(&self.history_path, self.max_backups);
+        Ok(())
     }
 
     /// Drop the oldest unpinned entries beyond `max_entries`, deleting their
@@ -584,6 +710,8 @@ pub(crate) fn test_storage(dir: &Path) -> Storage {
         image_dir: dir.join("images"),
         max_image_bytes: 1024 * 1024,
         max_text_bytes: 64 * 1024,
+        max_age_secs: None,
+        ignore_apps: Vec::new(),
         sync_dir: None,
     };
     storage.ensure_image_dir();
@@ -950,5 +1078,93 @@ mod tests {
             make_preview(&"y".repeat(500)).chars().count(),
             PREVIEW_CHARS
         );
+    }
+
+    fn age(s: &Storage, text: &str, days: f64) {
+        s.update(|h| {
+            let e = h.iter_mut().find(|e| entry_text(e) == text).unwrap();
+            e.time -= days * 86400.0;
+            e.updated = e.time;
+        })
+        .unwrap();
+    }
+
+    fn texts(s: &Storage) -> Vec<String> {
+        s.load_history().iter().map(entry_text).collect()
+    }
+
+    #[test]
+    fn nothing_is_stored_while_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = test_storage(dir.path());
+        assert_eq!(s.paused(), None);
+        s.resume().unwrap(); // Fine when not paused.
+
+        s.process_text("before");
+        assert_eq!(s.pause(None).unwrap(), Pause::Indefinitely);
+        s.process_text("secret");
+        s.process_image(b"png", "image/png");
+        assert_eq!(texts(&s), ["before"]);
+        // Another process (daemon, picker) sees the same.
+        assert_eq!(test_storage(dir.path()).paused(), Some(Pause::Indefinitely));
+
+        s.resume().unwrap();
+        s.process_text("after");
+        assert_eq!(texts(&s), ["after", "before"]);
+    }
+
+    #[test]
+    fn timed_pause_ends_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = test_storage(dir.path());
+        let Pause::Until(end) = s.pause(Some(30)).unwrap() else {
+            panic!("expected an end time");
+        };
+        assert!((end - now() - 1800.0).abs() < 5.0);
+        assert_eq!(s.paused(), Some(Pause::Until(end)));
+        fs::write(s.pause_path(), (now() - 1.0).to_string()).unwrap();
+        assert_eq!(s.paused(), None);
+        fs::write(s.pause_path(), "garbage").unwrap();
+        assert_eq!(
+            s.paused(),
+            Some(Pause::Indefinitely),
+            "when unsure, don't record"
+        );
+    }
+
+    #[test]
+    fn old_clips_expire_but_pinned_ones_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = test_storage(dir.path());
+        for text in ["old", "old pinned", "recent"] {
+            s.process_text(text);
+        }
+        s.process_image(b"png", "image/png");
+        s.toggle_pin(&get_hash("old pinned"));
+        for text in ["old", "old pinned", ""] {
+            age(&s, text, 8.0);
+        }
+        let image = s.image_path(&get_hash_bytes(b"png"), "image/png");
+        assert!(image.exists());
+
+        s.expire();
+        assert_eq!(s.load_history().len(), 4, "off by default");
+
+        s.max_age_secs = Some(7.0 * 86400.0);
+        s.expire();
+        let mut left = texts(&s);
+        left.sort();
+        assert_eq!(left, ["old pinned", "recent"]);
+        assert!(!image.exists(), "the image file is deleted too");
+        // Not left behind in the backups either.
+        for n in 1..=s.max_backups {
+            let backup = fs::read_to_string(backup_path(&s.history_path, n)).unwrap_or_default();
+            assert!(!backup.contains("\"old\""), "backup {} keeps the clip", n);
+        }
+
+        // Unpinning starts the clock again instead of deleting at once.
+        s.toggle_pin(&get_hash("old pinned"));
+        s.expire();
+        assert_eq!(s.load_history().len(), 2);
     }
 }

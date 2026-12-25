@@ -264,6 +264,15 @@ window.copyninja .empty-body {
     color: @cn_muted;
 }
 
+/* ── Paused notice ── */
+
+window.copyninja .paused {
+    padding: 6px 8px 6px 14px;
+    background-color: @cn_surface;
+    color: @cn_text;
+    font-size: $size_small;
+}
+
 /* ── Footer ── */
 
 window.copyninja .footer {

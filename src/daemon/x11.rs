@@ -1,4 +1,4 @@
-use super::{blocking, is_secret, session};
+use super::{blocking, is_secret, session, skip_capture};
 use crate::content::IMAGE_MIMES;
 use anyhow::{bail, Context, Result};
 use log::{debug, info, warn};
@@ -167,6 +167,10 @@ async fn poll() -> Result<()> {
 
 /// Detect available types and fetch the best one.
 async fn fetch_and_store() {
+    if skip_capture().await {
+        return;
+    }
+
     // Check available TARGETS
     let targets = list_targets().await.unwrap_or_default();
 

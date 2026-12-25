@@ -30,6 +30,10 @@ pub struct Config {
     pub image_dir: PathBuf,
     pub max_image_size_mb: u32,
     pub max_text_size_kb: u32,
+    /// Delete unpinned clips this many days after they were last copied; 0 keeps them.
+    pub max_age_days: u32,
+    /// Window classes / app IDs whose copies are never stored.
+    pub ignore_apps: Vec<String>,
     pub sync: SyncConfig,
     pub appearance: Appearance,
 }
@@ -94,6 +98,8 @@ impl Default for Config {
             image_dir: default_image_dir(),
             max_image_size_mb: 10,
             max_text_size_kb: 1024,
+            max_age_days: 0,
+            ignore_apps: Vec::new(),
             sync: SyncConfig::default(),
             appearance: Appearance::default(),
         }
@@ -125,7 +131,7 @@ fn default_history_file() -> PathBuf {
         .join(".clipboard_history.json")
 }
 
-fn config_path() -> Option<PathBuf> {
+pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("copyninja").join("config.toml"))
 }
 
@@ -335,6 +341,15 @@ mod tests {
         assert_eq!(config.log_level, "info");
         assert!(config.auto_paste);
         assert_eq!(config.paste_mode, PasteMode::Auto);
+        assert_eq!(config.max_age_days, 0, "off unless set");
+        assert!(config.ignore_apps.is_empty());
+    }
+
+    #[test]
+    fn test_privacy_options() {
+        let config = parse_ok("max_age_days = 7\nignore_apps = [\"KeePassXC\", \"signal\"]");
+        assert_eq!(config.max_age_days, 7);
+        assert_eq!(config.ignore_apps, ["KeePassXC", "signal"]);
     }
 
     #[test]

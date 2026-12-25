@@ -81,6 +81,8 @@ struct Picker {
     hints: gtk4::Box,
     status: gtk4::Label,
     clear_btn: gtk4::Button,
+    /// "Recording is paused", with a button to resume.
+    paused: gtk4::Box,
     palette: Palette,
     style: MarkupStyle,
 
@@ -195,6 +197,22 @@ impl Picker {
         footer.append(&clear_btn);
 
         let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let paused = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        paused.add_css_class("paused");
+        match storage::global().paused() {
+            Some(pause) => {
+                let label = gtk4::Label::new(Some(&format!("Recording is paused {}", pause)));
+                label.set_xalign(0.0);
+                label.set_hexpand(true);
+                label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                paused.append(&label);
+            }
+            None => paused.set_visible(false),
+        }
+        let resume_btn = gtk4::Button::with_label("Resume");
+        resume_btn.set_focus_on_click(false);
+        paused.append(&resume_btn);
+        vbox.append(&paused);
         vbox.append(&scrolled);
         vbox.append(&footer);
         window.set_child(Some(&vbox));
@@ -211,6 +229,7 @@ impl Picker {
             hints,
             status,
             clear_btn,
+            paused,
             palette,
             style,
             rows: RefCell::default(),
@@ -225,6 +244,12 @@ impl Picker {
             target,
         });
         picker.connect_signals();
+        let weak = Rc::downgrade(&picker);
+        resume_btn.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.resume();
+            }
+        });
         picker.populate(None, None);
 
         picker.window.present();
@@ -748,6 +773,16 @@ impl Picker {
     }
 
     /// "Clear history" asks for a second click within 3 seconds.
+    fn resume(self: &Rc<Self>) {
+        match storage::global().resume() {
+            Ok(()) => {
+                self.paused.set_visible(false);
+                self.show_status("Recording copies again");
+            }
+            Err(e) => self.show_status(&format!("Cannot resume: {}", e)),
+        }
+    }
+
     fn on_clear_clicked(self: &Rc<Self>) {
         let unpinned = self
             .rows

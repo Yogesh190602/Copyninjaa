@@ -1,11 +1,37 @@
 #!/usr/bin/env bash
 # uninstall.sh — Remove CopyNinja (Rust edition) from the system
+#
+#   --yes    Don't ask; keep the clipboard history, the config and the udev rule.
+#   --setup  Undo only the per-user setup (service, shortcut, window rules).
+#            `copyninja setup --undo` runs this, before removing a package.
 set -euo pipefail
+
+# In one block, so a download cut off halfway (curl … | bash) does nothing.
+{
 
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
 info()  { echo -e "${GREEN}[✓]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
 error() { echo -e "${RED}[✗]${NC} $*"; exit 1; }
+
+ASSUME_YES=0
+SETUP_ONLY=0
+for arg in "$@"; do
+    case "$arg" in
+        -y|--yes) ASSUME_YES=1 ;;
+        --setup)  SETUP_ONLY=1 ;;
+        *)        error "Unknown option: $arg (use --yes or --setup)" ;;
+    esac
+done
+
+# Ask on the terminal, not stdin (which may be this script). No terminal: no.
+ask() {
+    local answer=""
+    [[ "$ASSUME_YES" == "1" ]] && return 1
+    { : < /dev/tty; } 2>/dev/null || return 1
+    read -rp "$1 [y/N] " answer < /dev/tty || return 1
+    [[ "$answer" =~ ^[Yy] ]]
+}
 
 DESKTOP="${XDG_CURRENT_DESKTOP:-unknown}"
 COPYNINJA_MARKER="# CopyNinja keybinding"
@@ -28,11 +54,12 @@ if [[ "$DESKTOP" == "unknown" ]]; then
     fi
 fi
 
-echo ""
-echo "  This will completely remove CopyNinja from your system."
-echo ""
-read -rp "  Continue? [y/N] " answer
-[[ "$answer" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }
+if [[ "$SETUP_ONLY" != "1" && "$ASSUME_YES" != "1" ]]; then
+    echo ""
+    echo "  This will completely remove CopyNinja from your system."
+    echo ""
+    ask "  Continue?" || { echo "Aborted (use --yes to skip the question)."; exit 0; }
+fi
 
 # ── 1. Stop and disable the systemd service ───────────────────────────────
 if systemctl --user is-active copyninja.service &>/dev/null; then
@@ -50,10 +77,12 @@ systemctl --user daemon-reload
 info "Removed systemd unit file."
 
 # ── 2. Remove binary (and legacy Python scripts if present) ───────────────
-rm -f "$HOME/.local/bin/copyninja"
-rm -f "$HOME/.local/bin/clipdaemon.py"
-rm -f "$HOME/.local/bin/clippick.py"
-info "Removed binary and any legacy scripts."
+if [[ "$SETUP_ONLY" != "1" ]]; then
+    rm -f "$HOME/.local/bin/copyninja"
+    rm -f "$HOME/.local/bin/clipdaemon.py"
+    rm -f "$HOME/.local/bin/clippick.py"
+    info "Removed binary and any legacy scripts."
+fi
 
 # ── 3. Remove keybinding (DE-specific) ────────────────────────────────────
 remove_gnome_keybinding() {
@@ -149,6 +178,11 @@ case "$DESKTOP" in
         ;;
 esac
 
+if [[ "$SETUP_ONLY" == "1" ]]; then
+    info "Undid the per-user setup. Your clipboard history and config are untouched."
+    exit 0
+fi
+
 # ── 4. Remove legacy GNOME extension (from older installs) ────────────────
 EXT_UUID="copyninja-clip@copyninja"
 EXT_DIR="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
@@ -168,8 +202,7 @@ if [[ -f "$UDEV_RULE" ]]; then
     echo "  CopyNinja installed $UDEV_RULE, which gives your desktop"
     echo "  session write access to /dev/uinput (used by ydotool for auto-paste)."
     echo "  Other tools that use ydotool for typing/pasting may rely on it."
-    read -rp "  Remove it? [y/N] " del_udev || del_udev=""
-    if [[ "$del_udev" =~ ^[Yy]$ ]]; then
+    if ask "  Remove it (needs sudo)?"; then
         sudo rm -f "$UDEV_RULE" "$MODULES_CONF"
         sudo udevadm control --reload-rules || true
         sudo udevadm trigger --name-match=uinput 2>/dev/null || true
@@ -178,18 +211,16 @@ if [[ -f "$UDEV_RULE" ]]; then
 fi
 
 # ── 5. Remove clipboard history ───────────────────────────────────────────
-read -rp "  Delete clipboard history and cached images (~/.clipboard_history.json + backups + ~/.local/share/copyninja/images)? [y/N] " del_data
-if [[ "$del_data" =~ ^[Yy]$ ]]; then
+if ask "  Delete clipboard history and cached images (~/.clipboard_history.json + backups + ~/.local/share/copyninja/images)?"; then
     rm -f "$HOME/.clipboard_history.json" "$HOME"/.clipboard_history.json.bak.* \
-          "$HOME"/.clipboard_history.json.tmp* "$HOME/.clipboard_history.lock"
+          "$HOME"/.clipboard_history.json.tmp* "$HOME/.clipboard_history.lock" "$HOME/.clipboard_history.paused"
     rm -rf "$HOME/.local/share/copyninja/images"
     info "Removed history file, backups, and cached images."
 fi
 
 # ── 6. Remove config ──────────────────────────────────────────────────────
 if [[ -d "$HOME/.config/copyninja" ]]; then
-    read -rp "  Delete config directory (~/.config/copyninja)? [y/N] " del_conf
-    if [[ "$del_conf" =~ ^[Yy]$ ]]; then
+    if ask "  Delete config directory (~/.config/copyninja)?"; then
         rm -rf "$HOME/.config/copyninja"
         info "Removed config directory."
     fi
@@ -198,3 +229,5 @@ fi
 echo ""
 info "CopyNinja has been uninstalled."
 echo ""
+exit 0
+}
