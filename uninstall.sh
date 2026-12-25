@@ -87,15 +87,26 @@ remove_wm_keybinding() {
 remove_wm_window_rules() {
     local config_file="$1"
     if [[ -f "$config_file" ]] && grep -qF "$COPYNINJA_RULES_MARKER" "$config_file" 2>/dev/null; then
-        # Remove the marker line and only the CopyNinja rule lines right after
-        # it — never user lines that happen to follow without a blank line.
+        # Remove the marker line and only the exact rule lines install.sh wrote
+        # in the block after it (up to a blank line) — never user lines.
         # `cat >` keeps symlinked dotfiles intact.
         local tmp
         tmp="$(mktemp)"
         awk -v marker="$COPYNINJA_RULES_MARKER" '
-            index($0, marker)                            { inrules = 1; next }
-            inrules && index($0, "com.copyninja.picker") { next }
-                                                         { inrules = 0; print }
+            $0 == marker { block = 1; next }
+            $0 == "" { block = 0 }
+            !block { print; next }
+            $0 == "windowrulev2 = float, class:^(com.copyninja.picker)$" { next }
+            $0 == "windowrulev2 = dimaround, class:^(com.copyninja.picker)$" { next }
+            $0 == "windowrulev2 = stayfocused, class:^(com.copyninja.picker)$" { next }
+            $0 == "windowrulev2 = noborder, class:^(com.copyninja.picker)$" { next }
+            $0 == "windowrule = float on, match:class ^(com.copyninja.picker)$" { next }
+            $0 == "windowrule = dim_around on, match:class ^(com.copyninja.picker)$" { next }
+            $0 == "windowrule = stay_focused on, match:class ^(com.copyninja.picker)$" { next }
+            $0 == "windowrule = border_size 0, match:class ^(com.copyninja.picker)$" { next }
+            $0 == "for_window [app_id=\"com.copyninja.picker\"] floating enable, border none" { next }
+            $0 == "for_window [class=\"com.copyninja.picker\"] floating enable, border none" { next }
+            { print }
         ' "$config_file" > "$tmp" && cat "$tmp" > "$config_file"
         rm -f "$tmp"
         sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' "$config_file"
@@ -109,6 +120,10 @@ case "$DESKTOP" in
         ;;
     *Hyprland*|*hyprland*)
         remove_wm_keybinding "$HOME/.config/hypr/hyprland.conf"
+        # install.sh never edits hyprland.lua, it prints lines to paste.
+        if grep -qi copyninja "$HOME/.config/hypr/hyprland.lua" 2>/dev/null; then
+            warn "Remove the CopyNinja hl.bind and hl.window_rule lines from ~/.config/hypr/hyprland.lua by hand."
+        fi
         ;;
     *sway*|*Sway*)
         remove_wm_keybinding "$HOME/.config/sway/config"

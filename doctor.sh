@@ -2,7 +2,7 @@
 # doctor.sh — CopyNinja installation health check.
 # Run with: ./doctor.sh
 # Safe to run any time. Non-destructive. Reports PASS/FAIL for each check
-# and tells you exactly how to fix any failure.
+# and tells you exactly how to fix any failure. Exits 1 if anything failed.
 
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 
@@ -12,6 +12,7 @@ WARN_COUNT=0
 pass()  { echo -e "  ${GREEN}[OK]${NC}  $1"; }
 fail()  { echo -e "  ${RED}[!!]${NC}  $1"; echo -e "        ${YELLOW}fix:${NC} $2"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 warn()  { echo -e "  ${YELLOW}[??]${NC}  $1"; echo -e "        ${YELLOW}note:${NC} $2"; WARN_COUNT=$((WARN_COUNT + 1)); }
+note()  { echo "  [--]  $1"; }
 check() { if eval "$2"; then pass "$1"; else fail "$1" "$3"; fi; }
 
 # Package-manager-specific install hint for a package name.
@@ -19,13 +20,51 @@ PKG_MGR=""
 for pm in pacman apt-get dnf zypper; do
     if command -v "$pm" &>/dev/null; then PKG_MGR="$pm"; break; fi
 done
+# Map a tool to this distro's package name (same names as install.sh).
+pkg_name() {
+    case "$PKG_MGR:$1" in
+        apt-get:notify-send)         echo "libnotify-bin" ;;
+        zypper:notify-send)          echo "libnotify-tools" ;;
+        *:notify-send)               echo "libnotify" ;;
+        apt-get:gtk4|zypper:gtk4)    echo "libgtk-4-1" ;;
+        *:wl-paste)                  echo "wl-clipboard" ;;
+        *)                           echo "$1" ;;
+    esac
+}
 install_hint() {
+    local pkg
+    pkg="$(pkg_name "$1")"
     case "$PKG_MGR" in
-        pacman)  echo "sudo pacman -S $1" ;;
-        apt-get) echo "sudo apt-get install $1" ;;
-        dnf)     echo "sudo dnf install $1" ;;
-        zypper)  echo "sudo zypper install $1" ;;
-        *)       echo "install the '$1' package with your package manager" ;;
+        pacman)  echo "sudo pacman -S $pkg" ;;
+        apt-get) echo "sudo apt-get install $pkg" ;;
+        dnf)     echo "sudo dnf install $pkg" ;;
+        zypper)  echo "sudo zypper install $pkg" ;;
+        *)       echo "install the '$pkg' package with your package manager" ;;
+    esac
+}
+
+# GTK4 runtime library (same check as install.sh).
+gtk4_runtime_present() {
+    local ldc lib
+    for ldc in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+        if command -v "$ldc" &>/dev/null; then
+            [[ "$("$ldc" -p 2>/dev/null)" == *"libgtk-4.so.1"* ]] && return 0
+            break
+        fi
+    done
+    for lib in /usr/lib/libgtk-4.so.1 /usr/lib64/libgtk-4.so.1 /usr/lib/*-linux-gnu/libgtk-4.so.1; do
+        [[ -e "$lib" ]] && return 0
+    done
+    pkg-config --exists gtk4 2>/dev/null
+}
+
+# Print "0.1", "1" or nothing (same check as install.sh). No ydotool release
+# has --version, but only 0.1.x lists a "recorder" tool in its help and only
+# 1.x mentions YDOTOOL_SOCKET.
+ydotool_version() {
+    case "$(ydotool help 2>&1)" in
+        *YDOTOOL_SOCKET*) echo "1" ;;
+        *recorder*)       echo "0.1" ;;
     esac
 }
 
@@ -53,7 +92,52 @@ echo -e "${CYAN}── Config & keybinding ──${NC}"
 
 SESSION="${XDG_SESSION_TYPE:-unknown}"
 DESKTOP="${XDG_CURRENT_DESKTOP:-unknown}"
+
+# If XDG vars aren't set (SSH, TTY, etc.), detect them the way install.sh does
+if [[ "$SESSION" == "unknown" || "$SESSION" == "tty" ]]; then
+    if command -v loginctl &>/dev/null; then
+        GRAPHICAL_SESSION=$(loginctl list-sessions --no-legend 2>/dev/null \
+            | awk '{print $1}' \
+            | while read -r sid; do
+                stype=$(loginctl show-session "$sid" -p Type --value 2>/dev/null)
+                if [[ "$stype" == "wayland" || "$stype" == "x11" ]]; then
+                    echo "$stype"
+                    break
+                fi
+            done)
+        if [[ -n "${GRAPHICAL_SESSION:-}" ]]; then
+            SESSION="$GRAPHICAL_SESSION"
+        fi
+    fi
+    if [[ "$SESSION" == "unknown" || "$SESSION" == "tty" ]]; then
+        if pgrep -x "Hyprland|sway|mutter|kwin_wayland|weston" &>/dev/null; then
+            SESSION="wayland"
+        elif pgrep -x "Xorg|Xwayland|i3|openbox|xfwm4" &>/dev/null; then
+            SESSION="x11"
+        fi
+    fi
+fi
+
+if [[ "$DESKTOP" == "unknown" ]]; then
+    if pgrep -x "gnome-shell" &>/dev/null; then
+        DESKTOP="GNOME"
+    elif pgrep -x "Hyprland" &>/dev/null; then
+        DESKTOP="Hyprland"
+    elif pgrep -x "sway" &>/dev/null; then
+        DESKTOP="sway"
+    elif pgrep -x "i3" &>/dev/null; then
+        DESKTOP="i3"
+    elif pgrep -x "plasmashell" &>/dev/null; then
+        DESKTOP="KDE"
+    elif pgrep -x "xfce4-session" &>/dev/null; then
+        DESKTOP="XFCE"
+    fi
+fi
+
 echo "  session: $SESSION ($DESKTOP)"
+if [[ "$SESSION" != "wayland" && "$SESSION" != "x11" ]]; then
+    warn "could not detect the session type" "run this inside your desktop session; checking both the Wayland and X11 tools"
+fi
 
 if [[ "$SESSION" == "wayland" && "$DESKTOP" == *GNOME* ]]; then
     # GNOME hides the focused window, so only "auto" (Shift+Insert) pastes
@@ -102,10 +186,21 @@ fi
 echo ""
 echo -e "${CYAN}── Auto-paste prerequisites (Wayland) ──${NC}"
 
-if [[ "$SESSION" == "wayland" ]]; then
-    check "ydotoold running (user service)" \
-          "systemctl --user is-active ydotool.service >/dev/null" \
-          "systemctl --user enable --now ydotool.service"
+if [[ "$SESSION" != "x11" ]]; then
+    if ! command -v ydotool &>/dev/null; then
+        echo "  ydotool is not installed (see Required tools below)"
+    elif [[ "$(ydotool_version)" == "0.1" ]]; then
+        pass "ydotool 0.1.x (uses /dev/uinput directly, no daemon needed)"
+    elif pgrep -x ydotoold &>/dev/null; then
+        pass "ydotoold running"
+    elif systemctl --user cat ydotool.service &>/dev/null; then
+        check "ydotoold running (user service)" \
+              "systemctl --user is-active ydotool.service >/dev/null" \
+              "systemctl --user enable --now ydotool.service"
+    else
+        warn "ydotoold is not running, and the ydotool.service unit is not installed" \
+             "ydotool 1.x needs it: start 'ydotoold' from your desktop's autostart"
+    fi
 
     if [ -w /dev/uinput ]; then
         pass "/dev/uinput writable (ydotool can send keystrokes)"
@@ -124,11 +219,17 @@ fi
 echo ""
 echo -e "${CYAN}── Required tools ──${NC}"
 
-check "wl-paste (Wayland clipboard)"    "command -v wl-paste &>/dev/null" "$(install_hint wl-clipboard)"
+check "GTK4 runtime library"            "gtk4_runtime_present"            "$(install_hint gtk4)"
+check "notify-send (notifications)"     "command -v notify-send &>/dev/null" "$(install_hint notify-send)"
 check "xclip (X11 clipboard fallback)"  "command -v xclip &>/dev/null"    "$(install_hint xclip)"
-check "wtype (wlroots Wayland paste)"   "command -v wtype &>/dev/null"    "$(install_hint wtype)"
 check "xdotool (X11 paste)"             "command -v xdotool &>/dev/null"  "$(install_hint xdotool)"
-check "ydotool (Wayland paste via uinput)" "command -v ydotool &>/dev/null" "$(install_hint ydotool)"
+if [[ "$SESSION" == "x11" ]]; then
+    note "wl-paste, wtype and ydotool are only used on Wayland (not checked)"
+else
+    check "wl-paste (Wayland clipboard)"    "command -v wl-paste &>/dev/null" "$(install_hint wl-paste)"
+    check "wtype (wlroots Wayland paste)"   "command -v wtype &>/dev/null"    "$(install_hint wtype)"
+    check "ydotool (Wayland paste via uinput)" "command -v ydotool &>/dev/null" "$(install_hint ydotool)"
+fi
 
 echo ""
 echo -e "${CYAN}── Runtime status ──${NC}"
@@ -163,7 +264,7 @@ RECENT=$(journalctl --user -u copyninja --since "1 hour ago" --no-pager 2>/dev/n
 if [ -z "$RECENT" ]; then
     echo "  (none in the last hour)"
 else
-    echo "$RECENT" | sed 's/^/  /'
+    echo "  ${RECENT//$'\n'/$'\n'  }"
 fi
 
 echo ""
@@ -179,3 +280,4 @@ else
     echo "  and back in (or reboot) if the change does not apply right away."
 fi
 echo ""
+[[ $FAIL_COUNT -eq 0 ]]

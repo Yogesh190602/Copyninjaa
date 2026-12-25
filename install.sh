@@ -201,7 +201,8 @@ fi
 # two things most distro `ydotool` packages do NOT set up for you:
 #
 #   1. Write access to /dev/uinput (to create the virtual keyboard)
-#   2. ydotoold must be running (user systemd unit: ydotool.service)
+#   2. ydotoold must be running (ydotool 1.x). The 0.1.x client used by
+#      Debian/Ubuntu talks to uinput directly and does not need a daemon.
 #
 # Without these the user sees a "Auto-paste unavailable" toast and has
 # no idea why. Fix it here, once.
@@ -231,6 +232,19 @@ install_uinput_rule() {
     info "Installed $UDEV_RULE"
 }
 
+# Print "0.1", "1" or nothing. No ydotool release has --version, but only
+# 0.1.x lists a "recorder" tool in its help and only 1.x mentions
+# YDOTOOL_SOCKET. (src/picker/paste.rs just tries both key syntaxes, which
+# would type into the focused window here.)
+ydotool_version() {
+    local help
+    help="$(ydotool help 2>&1 || true)"
+    case "$help" in
+        *YDOTOOL_SOCKET*) echo "1" ;;
+        *recorder*)       echo "0.1" ;;
+    esac
+}
+
 if [[ "$SESSION_TYPE" == "wayland" || "$SESSION_TYPE" == "both" ]] && command -v ydotool &>/dev/null; then
     step "Configuring ydotool for auto-paste…"
 
@@ -257,7 +271,7 @@ if [[ "$SESSION_TYPE" == "wayland" || "$SESSION_TYPE" == "both" ]] && command -v
             echo "  from every keyboard (a keylogging capability), not just write to /dev/uinput."
             read -rp "  Add $USER to the 'input' group anyway? [y/N] " answer || answer=""
             if [[ "$answer" =~ ^[Yy]$ ]]; then
-                if id -nG "$USER" 2>/dev/null | tr ' ' '\n' | grep -qx 'input'; then
+                if [[ " $(id -nG "$USER" 2>/dev/null || true) " == *" input "* ]]; then
                     info "$USER is already in the 'input' group (log out and back in if it was added recently)."
                 elif sudo usermod -aG input "$USER"; then
                     GROUP_ADDED=1
@@ -272,8 +286,12 @@ if [[ "$SESSION_TYPE" == "wayland" || "$SESSION_TYPE" == "both" ]] && command -v
         fi
     fi
 
-    # Enable the ydotoold user service if the unit exists.
-    if systemctl --user list-unit-files 2>/dev/null | grep -q '^ydotool\.service'; then
+    # ydotool 0.1.x (notably Debian/Ubuntu) talks directly to uinput.
+    YDOTOOL_VERSION="$(ydotool_version)"
+    if [[ "$YDOTOOL_VERSION" == "0.1" ]]; then
+        info "ydotool 0.1.x uses /dev/uinput directly; no ydotoold service is needed."
+    # Not `list-unit-files | grep -q`: that can trip pipefail via SIGPIPE.
+    elif systemctl --user cat ydotool.service &>/dev/null; then
         if ! systemctl --user is-active ydotool.service &>/dev/null; then
             systemctl --user enable --now ydotool.service 2>&1 | tail -1 || true
             if systemctl --user is-active ydotool.service &>/dev/null; then
@@ -289,9 +307,15 @@ if [[ "$SESSION_TYPE" == "wayland" || "$SESSION_TYPE" == "both" ]] && command -v
             info "ydotool.service already running."
         fi
     else
-        warn "ydotool.service user unit not found — ydotoold (the ydotool daemon) must be running for auto-paste via ydotool."
-        echo "  Some distros don't ship a user unit for it. Start 'ydotoold' yourself"
-        echo "  (e.g. from your compositor's autostart), or create a user service for it."
+        if [[ "$YDOTOOL_VERSION" == "1" ]]; then
+            warn "ydotool 1.x needs ydotoold, but no ydotool.service unit exists."
+        else
+            warn "Could not tell the ydotool version, and no ydotool.service unit exists. ydotool 1.x needs ydotoold:"
+        fi
+        echo "  Run 'ydotoold' in a terminal to start it now, then add 'ydotoold' to"
+        echo "  your compositor's autostart for future logins (keep client and daemon"
+        echo "  on the same YDOTOOL_SOCKET, if you set a custom socket path)."
+        echo "  Auto-paste will use wtype/xdotool where available until ydotoold is running."
     fi
 fi
 
@@ -364,7 +388,7 @@ else
         trap 'rm -rf "$DL_DIR"' EXIT
 
         if curl -fsSL --retry 2 -o "$DL_DIR/$ASSET_NAME" "$ASSET_URL"; then
-            # Optional integrity check — works if maintainer uploaded the .sha256 file.
+            # Never install a downloaded binary without a verified checksum.
             SHA_URL="${ASSET_URL}.sha256"
             if curl -fsSL -o "$DL_DIR/$ASSET_NAME.sha256" "$SHA_URL" 2>/dev/null; then
                 if (cd "$DL_DIR" && sha256sum -c "$ASSET_NAME.sha256" >/dev/null 2>&1); then
@@ -374,6 +398,9 @@ else
                     rm -rf "$DL_DIR"
                     BUILT_BINARY=""
                 fi
+            else
+                warn "SHA256 checksum unavailable — refusing the prebuilt binary; will build from source."
+                rm -f "$DL_DIR/$ASSET_NAME"
             fi
 
             if [[ -f "$DL_DIR/$ASSET_NAME" ]]; then
@@ -505,8 +532,33 @@ EOF
 systemctl --user daemon-reload
 # reenable (not enable) so existing installs pick up the new WantedBy= symlinks.
 systemctl --user reenable copyninja.service
-systemctl --user restart copyninja.service
-info "Daemon started and enabled on login."
+systemctl --user restart copyninja.service || true
+
+# A Type=simple service counts as running the moment it is started, so also
+# require it to stay up for 5 seconds with the same PID and restart count.
+daemon_stays_up() {
+    local first="" _try
+    daemon_state() {
+        systemctl --user show copyninja.service -p SubState -p MainPID -p NRestarts 2>/dev/null || true
+    }
+    for _try in {1..10}; do
+        first="$(daemon_state)"
+        [[ "$first" == *"SubState=running"* ]] && break
+        sleep 1
+    done
+    [[ "$first" == *"SubState=running"* ]] || return 1
+    for _try in {1..5}; do
+        sleep 1
+        [[ "$(daemon_state)" == "$first" ]] || return 1
+    done
+}
+if daemon_stays_up; then
+    info "Daemon is active and enabled on login."
+else
+    warn "The daemon did not keep running after the restart. Recent service logs:"
+    journalctl --user -u copyninja.service -n 12 --no-pager 2>/dev/null || true
+    warn "Inspect the logs above, fix the reported problem, then run: systemctl --user restart copyninja.service"
+fi
 
 if [[ "$SESSION_TYPE" != "wayland" && "$SESSION_TYPE" != "x11" ]]; then
     info "Note: Daemon will auto-detect the display and start monitoring once a graphical session is available."
@@ -584,7 +636,7 @@ setup_gnome_keybinding() {
         NEW_PATH="$FOUND_SLOT"
     else
         SLOT=0
-        while echo "$EXISTING" | grep -q "custom${SLOT}/" 2>/dev/null; do
+        while [[ "$EXISTING" == *"custom${SLOT}/"* ]]; do
             SLOT=$((SLOT + 1))
         done
         NEW_PATH="${CUSTOM_PATH}/custom${SLOT}/"
@@ -592,7 +644,7 @@ setup_gnome_keybinding() {
         if [[ "$EXISTING" == "@as []" ]]; then
             NEW_LIST="['${NEW_PATH}']"
         else
-            NEW_LIST=$(echo "$EXISTING" | sed "s|]|, '${NEW_PATH}']|")
+            NEW_LIST="${EXISTING%]}, '${NEW_PATH}']"
         fi
         gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "$NEW_LIST"
     fi
@@ -614,53 +666,113 @@ setup_wm_keybinding() {
     fi
 
     if grep -qF "$COPYNINJA_MARKER" "$config_file" 2>/dev/null; then
-        # Update existing keybinding: drop the marker, the bind line after it,
-        # and the blank line we added before it, so reinstalls don't pile up
-        # empty lines. `cat >` keeps symlinked dotfiles intact.
+        # Replace the line after the marker where it is, so reinstalling
+        # gives the same file. `cat >` keeps symlinked dotfiles intact.
         local tmp
         tmp="$(mktemp)"
-        awk -v marker="$COPYNINJA_MARKER" '
-            index($0, marker) { skip = 1; hasheld = 0; next }
-            skip              { skip = 0; next }
-            {
-                if (hasheld) { print ""; hasheld = 0 }
-                if ($0 == "") { hasheld = 1 } else { print }
-            }
-            END { if (hasheld) print "" }
+        BIND_LINE="$bind_line" awk -v marker="$COPYNINJA_MARKER" '
+            skip { skip = 0; next }
+            { print }
+            index($0, marker) { print ENVIRON["BIND_LINE"]; skip = 1 }
         ' "$config_file" > "$tmp" && cat "$tmp" > "$config_file"
         rm -f "$tmp"
-        info "Updating existing keybinding in $config_file"
+        info "Updated the keybinding in $config_file"
+        return
     fi
 
-    echo "" >> "$config_file"
-    echo "$COPYNINJA_MARKER" >> "$config_file"
-    echo "$bind_line" >> "$config_file"
+    {
+        echo ""
+        echo "$COPYNINJA_MARKER"
+        echo "$bind_line"
+    } >> "$config_file"
     info "Keybinding added to $config_file"
 }
 
 COPYNINJA_RULES_MARKER="# CopyNinja window rules"
 
+# setup_wm_window_rules FILE OLD_RULES RULE...
+# OLD_RULES: lines an earlier install may have written for this window
+# manager, one per line. They are replaced along with RULE itself.
 setup_wm_window_rules() {
-    local config_file="$1"
-    shift
-    local rules=("$@")
+    local config_file="$1" old_rules="$2" new_rules
+    shift 2
+    new_rules="$(printf '%s\n' "$@")"
 
     if [[ ! -f "$config_file" ]]; then
         return
     fi
 
-    # Avoid duplicates
-    if grep -qF "$COPYNINJA_RULES_MARKER" "$config_file" 2>/dev/null; then
-        info "Window rules already present in $config_file"
+    if grep -qxF "$COPYNINJA_RULES_MARKER" "$config_file" 2>/dev/null; then
+        # Replace only our exact lines, and only in the block after our marker
+        # (it ends at a blank line). Everything else is the user's.
+        local tmp
+        tmp="$(mktemp)"
+        OLD_RULES="$old_rules" NEW_RULES="$new_rules" awk -v marker="$COPYNINJA_RULES_MARKER" '
+            BEGIN {
+                n = split(ENVIRON["OLD_RULES"] "\n" ENVIRON["NEW_RULES"], lines, "\n")
+                for (i = 1; i <= n; i++) if (lines[i] != "") ours[lines[i]] = 1
+            }
+            $0 == marker          { print; print ENVIRON["NEW_RULES"]; block = 1; next }
+            $0 == ""              { block = 0 }
+            block && ($0 in ours) { next }
+            { print }
+        ' "$config_file" > "$tmp" && cat "$tmp" > "$config_file"
+        rm -f "$tmp"
+        info "Updated the window rules in $config_file"
         return
     fi
 
-    echo "" >> "$config_file"
-    echo "$COPYNINJA_RULES_MARKER" >> "$config_file"
-    for rule in "${rules[@]}"; do
-        echo "$rule" >> "$config_file"
-    done
+    {
+        echo ""
+        echo "$COPYNINJA_RULES_MARKER"
+        echo "$new_rules"
+    } >> "$config_file"
     info "Window rules added to $config_file"
+}
+
+# ── Hyprland: which config file and which syntax ──────────────────────────
+# 0.55+ loads hyprland.lua and ignores hyprland.conf when both exist
+# (https://hypr.land/news/26_lua/); 0.57 dropped hyprland.conf altogether
+# (https://hypr.land/news/update57/). We don't edit Lua code, since it may be
+# split into modules: we print the lines to paste instead.
+HYPR_CONF="$HOME/.config/hypr/hyprland.conf"
+HYPR_LUA="$HOME/.config/hypr/hyprland.lua"
+HYPR_MINOR=""   # 0.53.1 → 53; empty when unknown
+HYPR_USES_LUA=0
+if [[ "$DESKTOP" == *[Hh]yprland* ]]; then
+    HYPR_VERSION="$(hyprctl version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+    case "$HYPR_VERSION" in
+        "")  ;;
+        0.*) HYPR_MINOR="${HYPR_VERSION#0.}" ;;
+        *)   HYPR_MINOR=999 ;;
+    esac
+    if (( ${HYPR_MINOR:-0} >= 57 )) || { [[ -e "$HYPR_LUA" ]] && (( ${HYPR_MINOR:-55} >= 55 )); }; then
+        HYPR_USES_LUA=1
+    fi
+fi
+
+# Syntax: https://wiki.hypr.land/0.55.0/Configuring/Basics/Binds/ and
+# https://wiki.hypr.land/0.55.0/Configuring/Basics/Window-Rules/
+print_hypr_lua() {
+    if [[ -e "$HYPR_LUA" ]]; then
+        warn "This Hyprland is configured in Lua, which install.sh does not edit."
+        echo "  Add these lines to $HYPR_LUA (once):"
+    else
+        warn "This Hyprland no longer reads hyprland.conf, only hyprland.lua, which you don't have yet."
+        echo "  Once your config is moved to $HYPR_LUA, add these lines to it:"
+    fi
+    cat <<EOF
+
+hl.bind("SUPER + SHIFT + V", hl.dsp.exec_cmd("$PICK_CMD"))
+hl.window_rule({
+    match = { class = "^(com.copyninja.picker)$" },
+    float = true,
+    dim_around = true,
+    stay_focused = true,
+    border_size = 0,
+})
+
+EOF
 }
 
 case "$DESKTOP" in
@@ -668,9 +780,11 @@ case "$DESKTOP" in
         setup_gnome_keybinding
         ;;
     *Hyprland*|*hyprland*)
-        setup_wm_keybinding \
-            "$HOME/.config/hypr/hyprland.conf" \
-            "bind = SUPER SHIFT, V, exec, $PICK_CMD"
+        if [[ "$HYPR_USES_LUA" == "1" ]]; then
+            print_hypr_lua
+        else
+            setup_wm_keybinding "$HYPR_CONF" "bind = SUPER SHIFT, V, exec, $PICK_CMD"
+        fi
         ;;
     *sway*|*Sway*)
         setup_wm_keybinding \
@@ -681,6 +795,12 @@ case "$DESKTOP" in
         setup_wm_keybinding \
             "$HOME/.config/i3/config" \
             "bindsym Mod4+Shift+v exec $PICK_CMD"
+        ;;
+    *KDE*|*Plasma*)
+        echo "  KDE Plasma shortcut setup (Plasma 5 and 6):"
+        echo "    1. Open System Settings → Shortcuts → Add New → Command or Script."
+        echo "    2. Set the command to: $PICK_CMD"
+        echo "    3. Assign Meta+Shift+V and apply."
         ;;
     *)
         warn "Automatic keybinding setup not supported for '$DESKTOP'."
@@ -692,21 +812,39 @@ esac
 # ── 6. Window rules (DE-specific) ────────────────────────────────────────
 case "$DESKTOP" in
     *Hyprland*|*hyprland*)
-        setup_wm_window_rules \
-            "$HOME/.config/hypr/hyprland.conf" \
-            'windowrulev2 = float, class:^(com.copyninja.picker)$' \
-            'windowrulev2 = dimaround, class:^(com.copyninja.picker)$' \
-            'windowrulev2 = stayfocused, class:^(com.copyninja.picker)$' \
+        # Window rule syntax changed in 0.53:
+        # https://wiki.hypr.land/0.53.0/Configuring/Window-Rules/
+        HYPR_RULES_OLD=(
+            'windowrulev2 = float, class:^(com.copyninja.picker)$'
+            'windowrulev2 = dimaround, class:^(com.copyninja.picker)$'
+            'windowrulev2 = stayfocused, class:^(com.copyninja.picker)$'
             'windowrulev2 = noborder, class:^(com.copyninja.picker)$'
+        )
+        HYPR_RULES_NEW=(
+            'windowrule = float on, match:class ^(com.copyninja.picker)$'
+            'windowrule = dim_around on, match:class ^(com.copyninja.picker)$'
+            'windowrule = stay_focused on, match:class ^(com.copyninja.picker)$'
+            'windowrule = border_size 0, match:class ^(com.copyninja.picker)$'
+        )
+        HYPR_RULES_ALL="$(printf '%s\n' "${HYPR_RULES_OLD[@]}" "${HYPR_RULES_NEW[@]}")"
+        if [[ "$HYPR_USES_LUA" == "1" ]]; then
+            :  # printed with the keybinding above
+        elif [[ -z "$HYPR_MINOR" ]]; then
+            warn "Could not detect the Hyprland version; leaving window rules unchanged. Re-run ./install.sh inside Hyprland."
+        elif (( HYPR_MINOR >= 53 )); then
+            setup_wm_window_rules "$HYPR_CONF" "$HYPR_RULES_ALL" "${HYPR_RULES_NEW[@]}"
+        else
+            setup_wm_window_rules "$HYPR_CONF" "$HYPR_RULES_ALL" "${HYPR_RULES_OLD[@]}"
+        fi
         ;;
     *sway*|*Sway*)
         setup_wm_window_rules \
-            "$HOME/.config/sway/config" \
+            "$HOME/.config/sway/config" "" \
             'for_window [app_id="com.copyninja.picker"] floating enable, border none'
         ;;
     *i3*|*I3*)
         setup_wm_window_rules \
-            "$HOME/.config/i3/config" \
+            "$HOME/.config/i3/config" "" \
             'for_window [class="com.copyninja.picker"] floating enable, border none'
         ;;
 esac

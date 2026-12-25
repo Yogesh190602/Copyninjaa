@@ -14,16 +14,37 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install system dependencies (GTK4)
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libglib2.0-dev pkg-config build-essential
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
   build:
     # Build on the oldest-supported Ubuntu to get the widest glibc compatibility.
     # Binaries built on newer Ubuntu won't run on older systems because of
     # GLIBC_* versioned symbols. Ubuntu 22.04 ships glibc 2.35 — covers most
     # current distros (Arch, Fedora 36+, Debian 12+, Ubuntu 22.04+).
-    runs-on: ubuntu-22.04
+    needs: test
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
     env:
       TARGET: ${{ matrix.target }}
     steps:
