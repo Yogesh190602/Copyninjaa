@@ -7,9 +7,27 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APP="${CARGO_TARGET_DIR:-$ROOT/target}/debug/copyninja"
+command -v python3 >/dev/null || { echo "python3 is needed (it holds a socket open)."; exit 1; }
 [[ -x "$APP" ]] || { echo "Run 'cargo build' first: $APP is missing."; exit 1; }
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'kill "$SOCKETS_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
+
+# Sockets like ydotoold's (datagram): one that is listened on, a closed one,
+# and one we may not write to. Tests link them into place.
+mkdir -p "$TMP/sockets" "$TMP/run" "$TMP/tmp" "$TMP/proc"
+python3 -c '
+import os, signal, socket, sys
+held = []
+for name in ("dead", "denied", "live"):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.bind(sys.argv[1] + "/" + name)
+    os.chmod(sys.argv[1] + "/" + name, 0o400 if name == "denied" else 0o600)
+    s.close() if name == "dead" else held.append(s)
+print("ready", flush=True)
+signal.pause()' "$TMP/sockets" > "$TMP/sockets.log" &
+SOCKETS_PID=$!
+for _ in {1..50}; do [[ -s "$TMP/sockets.log" ]] && break; sleep 0.1; done
+[[ -s "$TMP/sockets.log" ]] || { echo "Could not create the test sockets."; exit 1; }
 
 REPO="$TMP/repo"; BIN="$TMP/bin"; WAYLAND_BIN="$TMP/wayland-bin"; OUT="$TMP/out"
 mkdir -p "$REPO" "$BIN" "$WAYLAND_BIN"
@@ -52,7 +70,17 @@ count='$TMP/show-count'
 case "\$*" in
     *restart*copyninja*) rm -f "\$count" ;;
     *"enable --now copyninja"*) [ "\$DAEMON" = dead ] || : > '$TMP/started' ;;
-    *"enable --now ydotool"*) : > '$TMP/ydotool-started' ;;
+    *show-environment*) [ -z "\$SESSION_SOCKET" ] || echo "YDOTOOL_SOCKET=\$SESSION_SOCKET" ;;
+    *"enable --now ydotool"*)
+        echo enable >> '$TMP/ydotool-changes'
+        [ "\$YDOTOOL_UNIT" = yes ] || exit 1
+        : > '$TMP/ydotool-started'; $(command -v ln) -f '$TMP/sockets/live' '$TMP/run/.ydotool_socket' ;;
+    *unmask*|*stop*ydotool*|*restart*ydotool*) echo "\$*" >> '$TMP/ydotool-changes' ;;
+    *LoadState*ydotool*|*ydotool*LoadState*)
+        case "\$YDOTOOL_UNIT" in yes) load=loaded ;; masked) load=masked ;; *) load=not-found ;; esac
+        active=inactive
+        if [ "\$YDOTOOL_ACTIVE" = yes ] || [ -e '$TMP/ydotool-started' ]; then active=active; fi
+        case "\$*" in *--value*) echo \$load ;; *) echo LoadState=\$load; echo ActiveState=\$active ;; esac ;;
     *is-active*copyninja*) [ "\$DAEMON" != dead ] && { [ "\$DAEMON" != stopped ] || [ -e '$TMP/started' ]; } ;;
     *"cat copyninja"*) [ "\$UNIT" != no ] || [ -e "\$HOME/.config/systemd/user/copyninja.service" ] ;;
     *is-active*ydotool*) [ "\$YDOTOOL_ACTIVE" = yes ] || [ -e '$TMP/ydotool-started' ] ;;
@@ -118,7 +146,10 @@ case "$*" in
     *) cp "$RELEASE_DIR/app.tar.gz" "$out" ;;
 esac
 EOF
-stub "$TMP/copyninja" <<< $'#!/bin/sh\necho "copyninja 1.2.3"'
+# The released program: only the question install.sh asks it is real.
+stub "$TMP/copyninja" <<< "#!/bin/sh
+[ \"\$1\" != ydotool-socket ] || exec '$APP' ydotool-socket
+echo 'copyninja 1.2.3'"
 mkdir -p "$TMP/release" && tar -czf "$TMP/release/app.tar.gz" -C "$TMP" copyninja
 stub "$BIN/cargo" <<EOF
 #!/bin/sh
@@ -141,13 +172,19 @@ VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)
 # run SCRIPT HOME SESSION DESKTOP [VAR=value...] [-- ARGS...]
 # SCRIPT is one of the scripts, or "app" for the built binary. There is no
 # terminal, so nothing can be asked, unless TTY_ANSWERS holds what to type.
+# SOCKET is the ydotoold socket in the default place: live, dead, denied or
+# none. By default it is there when the unit is active.
 run() {
     local script="$1" home="$2" session="$3" desktop="$4" path="$BIN" vars=() cmd
     shift 4
     while [[ $# -gt 0 && "$1" != "--" ]]; do vars+=("$1"); shift; done
     [[ $# -gt 0 ]] && shift
     [[ "$session" == x11 ]] || path="$WAYLAND_BIN:$BIN"
-    mkdir -p "$home" "$TMP/run"
+    mkdir -p "$home"
+    local socket="${SOCKET:-live}"
+    [[ -n "${SOCKET:-}" || " ${vars[*]} " != *" YDOTOOL_ACTIVE=no "* ]] || socket=none
+    rm -f "$TMP/run/.ydotool_socket"
+    [[ "$socket" == none ]] || ln "$TMP/sockets/$socket" "$TMP/run/.ydotool_socket"
     case "$script" in
         app)   cmd=("$APP" "$@") ;;
         piped) cmd=(bash "$TMP/piped.sh" "$@") ;;
@@ -156,6 +193,7 @@ run() {
     cmd=(env -i PATH="${EXTRA_PATH:+$EXTRA_PATH:}$path" HOME="$home" USER=tester LANG=C.UTF-8
         TMPDIR="$TMP" XDG_SESSION_TYPE="$session" XDG_CURRENT_DESKTOP="$desktop"
         DISPLAY=:9999 XDG_RUNTIME_DIR="$TMP/run" COPYNINJA_TEST_UINPUT="$TMP/uinput"
+        COPYNINJA_TEST_ROOT="$TMP"
         DAEMON=ok YDOTOOL=1 YDOTOOL_UNIT=yes YDOTOOL_ACTIVE=yes GTK4=yes RELEASE="$VERSION"
         "${vars[@]}" "${cmd[@]}")
     if [[ -n "${TTY_ANSWERS:-}" ]]; then
@@ -220,13 +258,80 @@ expect 'stopped ydotool unit: suggests enabling it' says 'systemctl --user enabl
 run doctor.sh "$H" wayland GNOME YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect 'no ydotool unit: says so' says 'ydotool.service unit is not installed'
 expect 'no ydotool unit: does not suggest enabling it' not says 'enable --now ydotool.service'
-run doctor.sh "$H" wayland GNOME YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no RUNNING=ydotoold
+SOCKET=live run doctor.sh "$H" wayland GNOME YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect 'ydotoold started without a unit is accepted' says 'All checks passed'
 run doctor.sh "$H" wayland GNOME YDOTOOL=0.1 YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect '9 doctor recognizes ydotool 0.1.x without --version' says 'All checks passed'
 
+# ── The ydotoold socket ───────────────────────────────────────────────────
+echo '# ydotoold socket'
+# system_daemon SOCKET: root's ydotoold uses $TMP/run/ydotool.sock, which is
+# live, dead or denied. RUNNING makes pgrep see it, as 1.3.0's doctor did.
+CUSTOM="$TMP/run/ydotool.sock"
+system_daemon() {
+    ln -f "$TMP/sockets/$1" "$CUSTOM"
+    mkdir -p "$TMP/proc/812"
+    echo ydotoold > "$TMP/proc/812/comm"
+    printf 'Name:\tydotoold\nUid:\t0\t0\t0\t0\n' > "$TMP/proc/812/status"
+    printf '%s\0' /usr/bin/ydotoold "--socket-path=$CUSTOM" --socket-perm=0600 --socket-own=1000:1000 \
+        > "$TMP/proc/812/cmdline"
+}
+MASKED=(YDOTOOL_UNIT=masked YDOTOOL_ACTIVE=no RUNNING=ydotoold)
+rm -f "$TMP/ydotool-changes"
+
+system_daemon live
+expect 'reported PC: healthy' run doctor.sh "$H" wayland GNOME "${MASKED[@]}"
+expect 'reported PC: names the socket it connected to' says "ydotoold answers on $CUSTOM"
+mv "$TMP/uinput" "$TMP/uinput.away"
+expect "reported PC: root's ydotoold needs no access to /dev/uinput from us" run doctor.sh "$H" wayland GNOME "${MASKED[@]}"
+run install.sh "$TMP/install-reported" wayland GNOME "${MASKED[@]}"
+expect 'reported PC: install.sh finds it' says "ydotoold already answers on $CUSTOM"
+expect 'reported PC: install.sh asks for nothing' not says 'udev rule'
+mv "$TMP/uinput.away" "$TMP/uinput"
+run doctor.sh "$H" wayland GNOME YDOTOOL_ACTIVE=no -- --fix
+expect 'reachable ydotoold, stopped unit: --fix has nothing to do' says 'Nothing to fix without root'
+run install.sh "$TMP/install-reported" wayland GNOME YDOTOOL_ACTIVE=no
+expect 'reachable ydotoold: the services are left alone' [ ! -e "$TMP/ydotool-changes" ]
+
+for state in dead denied; do
+    [[ "$state" == denied && "$(id -u)" == 0 ]] && continue # root may use any socket
+    system_daemon "$state"
+    expect "$state socket: fails, although ydotoold runs" not run doctor.sh "$H" wayland GNOME "${MASKED[@]}"
+    case "$state" in
+        dead) expect 'dead socket: says the unit is masked' says 'ydotool.service is masked'
+              expect 'dead socket: says how to unmask it' says 'systemctl --user unmask ydotool.service' ;;
+        denied) expect 'denied socket: says so' says "no permission to use ydotoold's socket $CUSTOM"
+                expect 'denied socket: says how to get permission' says '--socket-own=' ;;
+    esac
+    run doctor.sh "$H" wayland GNOME "${MASKED[@]}" -- --fix
+    expect "$state socket: --fix still fails" says 'failure(s)'
+    run install.sh "$TMP/install-reported" wayland GNOME "${MASKED[@]}"
+    expect "$state socket: install.sh explains the masked unit" says 'ydotool.service is masked, so it is left alone'
+    expect "$state socket: the masked unit is left alone" [ ! -e "$TMP/ydotool-changes" ]
+done
+
+system_daemon live
+WRONG="$TMP/sockets/dead"
+expect 'dead YDOTOOL_SOCKET: fails' not run doctor.sh "$H" wayland GNOME YDOTOOL_SOCKET="$WRONG" SESSION_SOCKET="$WRONG"
+expect 'dead YDOTOOL_SOCKET: says so' says "YDOTOOL_SOCKET is set, but no ydotoold is listening on $WRONG"
+expect 'dead YDOTOOL_SOCKET: without it, one is found' says 'is found without it'
+expect 'dead YDOTOOL_SOCKET: no difference to report' not says 'YDOTOOL_SOCKET differs'
+expect 'YDOTOOL_SOCKET only in the shell: the session counts' run doctor.sh "$H" wayland GNOME YDOTOOL_SOCKET="$WRONG"
+expect 'YDOTOOL_SOCKET only in the shell: says so' says "YDOTOOL_SOCKET differs: $WRONG in this shell, not set in the desktop session"
+expect 'YDOTOOL_SOCKET only in the session: fails when dead' not run doctor.sh "$H" wayland GNOME SESSION_SOCKET="$WRONG"
+expect 'YDOTOOL_SOCKET only in the session: says so' says "not set in this shell, $WRONG in the desktop session"
+expect 'live YDOTOOL_SOCKET in both: healthy' run doctor.sh "$H" wayland GNOME YDOTOOL_SOCKET="$CUSTOM" SESSION_SOCKET="$CUSTOM"
+expect 'live YDOTOOL_SOCKET in both: is the one used' says "ydotoold answers on $CUSTOM"
+rm -r "$TMP/proc/812" "$CUSTOM"
+
+mkdir -p "$H/.config/copyninja"
+echo 'auto_paste = false' > "$H/.config/copyninja/config.toml"
+expect 'auto_paste off: is no failure' run doctor.sh "$H" wayland GNOME
+expect 'auto_paste off: warns' says 'auto_paste = false: picking a clip only copies it'
+rm "$H/.config/copyninja/config.toml"
+
 rm "$TMP/uinput"
-expect '10 missing /dev/uinput fails' not run doctor.sh "$H" wayland GNOME
+expect '10 missing /dev/uinput fails' not run doctor.sh "$H" wayland GNOME YDOTOOL=0.1 YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect '10 missing /dev/uinput: gives the modprobe fix' says 'sudo modprobe uinput'
 : > "$TMP/uinput"
 mkdir -p "$H/.config/copyninja"
@@ -260,7 +365,7 @@ expect 'fix: says the daemon fix failed' says 'start the daemon: FAILED'
 rm "$TMP/uinput"
 BIN_ALL="$BIN"; mkdir -p "$TMP/no-xclip"; for tool in "$BIN"/*; do ln -s "$tool" "$TMP/no-xclip/"; done
 rm "$TMP/no-xclip/xclip"; BIN="$TMP/no-xclip"
-expect 'fix: root problems still fail' not run app "$H" wayland GNOME -- doctor --fix
+expect 'fix: root problems still fail' not run app "$H" wayland GNOME YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no -- doctor --fix
 expect 'fix: prints the uinput command' says 'sudo modprobe uinput'
 expect 'fix: prints the package command' says 'install with your package manager: xclip'
 BIN="$BIN_ALL"; : > "$TMP/uinput"
@@ -322,16 +427,16 @@ done
 
 MISSED=0
 for _ in 1 2 3 4 5; do
-    run install.sh "$TMP/install-kde" wayland KDE
+    SOCKET=none run install.sh "$TMP/install-kde" wayland KDE
     says 'ydotool.service already running' || MISSED=$((MISSED + 1))
 done
 expect '3 install finds an existing ydotool unit 5 times out of 5' [ "$MISSED" -eq 0 ]
 expect 'KDE: prints the manual steps' says 'Meta+Shift+V'
-run install.sh "$TMP/install-kde" wayland KDE YDOTOOL=0.1 YDOTOOL_UNIT=no
+run install.sh "$TMP/install-kde" wayland KDE YDOTOOL=0.1 YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect '9 install recognizes ydotool 0.1.x without --version' says 'no ydotoold service is needed'
-run install.sh "$TMP/install-kde" wayland KDE YDOTOOL_UNIT=no
+run install.sh "$TMP/install-kde" wayland KDE YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect '9 ydotool 1.x without a unit: explains ydotoold' says 'ydotool 1.x needs ydotoold'
-run install.sh "$TMP/install-kde" wayland KDE YDOTOOL=odd YDOTOOL_UNIT=no
+run install.sh "$TMP/install-kde" wayland KDE YDOTOOL=odd YDOTOOL_UNIT=no YDOTOOL_ACTIVE=no
 expect '9 unknown ydotool version: no empty version printed' not grep -q 'ydotool  ' "$OUT"
 expect '9 unknown ydotool version: says it is unknown' says 'Could not tell'
 expect '3 no pipe into grep -q left in the scripts' \
@@ -446,17 +551,17 @@ expect 'piped: a download cut off halfway does nothing' [ ! -e "$TMP/half" ]
 
 # Questions: without a terminal the answer is no, even where the default is yes.
 rm "$TMP/uinput"
-run piped "$TMP/ask-none" wayland KDE RELEASE_SHA=ok
+run piped "$TMP/ask-none" wayland KDE RELEASE_SHA=ok YDOTOOL_ACTIVE=no
 expect 'no terminal: the udev rule is skipped' says 'no terminal to ask on'
 expect 'no terminal: sudo is not called' [ ! -e "$TMP/sudo.log" ]
-TTY_ANSWERS='n\nn\n' run piped "$TMP/ask-no" wayland KDE RELEASE_SHA=ok
+TTY_ANSWERS='n\nn\n' run piped "$TMP/ask-no" wayland KDE RELEASE_SHA=ok YDOTOOL_ACTIVE=no
 expect 'piped with a terminal: asks there' says 'Install the udev rule now (needs sudo)? [Y/n]'
 expect 'piped with a terminal: "n" is respected' [ ! -e "$TMP/sudo.log" ]
 expect 'piped with a terminal: installs' says 'Installation complete'
-TTY_ANSWERS='\nn\n' run piped "$TMP/ask-yes" wayland KDE RELEASE_SHA=ok
+TTY_ANSWERS='\nn\n' run piped "$TMP/ask-yes" wayland KDE RELEASE_SHA=ok YDOTOOL_ACTIVE=no
 expect 'piped with a terminal: Enter takes the default' grep -q 'sudo tee .*60-copyninja-uinput.rules' "$TMP/sudo.log"
 rm -f "$TMP/sudo.log"
-run piped "$TMP/ask-flag" wayland KDE RELEASE_SHA=ok -- --yes
+run piped "$TMP/ask-flag" wayland KDE RELEASE_SHA=ok YDOTOOL_ACTIVE=no -- --yes
 expect '--yes: installs the udev rule' grep -q 'sudo tee .*60-copyninja-uinput.rules' "$TMP/sudo.log"
 expect '--yes: never joins the input group' not grep -q usermod "$TMP/sudo.log"
 rm -f "$TMP/sudo.log"; : > "$TMP/uinput"

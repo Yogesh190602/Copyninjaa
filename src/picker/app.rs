@@ -772,7 +772,6 @@ impl Picker {
         self.populate(None, index);
     }
 
-    /// "Clear history" asks for a second click within 3 seconds.
     fn resume(self: &Rc<Self>) {
         match storage::global().resume() {
             Ok(()) => {
@@ -783,6 +782,7 @@ impl Picker {
         }
     }
 
+    /// "Clear history" asks for a second click within 3 seconds.
     fn on_clear_clicked(self: &Rc<Self>) {
         let unpinned = self
             .rows

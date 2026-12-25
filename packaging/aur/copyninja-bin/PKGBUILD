@@ -1,7 +1,7 @@
 # Maintainer: Yogesh <112334181+Yogesh190602@users.noreply.github.com>
 # After publishing a release, run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
 pkgname=copyninja-bin
-pkgver=1.3.0
+pkgver=1.3.1
 pkgrel=1
 pkgdesc="Clipboard history manager for Wayland and X11 with a GTK4 picker, themes and sync (prebuilt)"
 arch=('x86_64' 'aarch64')

@@ -310,9 +310,26 @@ ydotool_version() {
     esac
 }
 
+# Print the socket of a ydotoold that auto-paste can use, if there is one. The
+# program looks for it, so that this script, the picker and the doctor agree.
+ydotoold_socket() {
+    local socket
+    socket="$("$BIN" ydotool-socket 2>/dev/null || true)"
+    if [[ "$socket" == /* ]]; then echo "$socket"; fi
+}
+
 setup_ydotool() {
     if [[ "$SESSION_TYPE" == "wayland" || "$SESSION_TYPE" == "both" ]] && command -v ydotool &>/dev/null; then
         step "Configuring ydotool for auto-paste…"
+
+        # A ydotoold that already answers has /dev/uinput open. Leave it and the
+        # services alone, whoever runs it.
+        local socket
+        socket="$(ydotoold_socket)"
+        if [[ -n "$socket" ]]; then
+            info "ydotoold already answers on $socket — nothing to set up."
+            return 0
+        fi
 
         # /dev/uinput access first — ydotoold can't start without it.
         if [[ -w /dev/uinput ]]; then
@@ -355,6 +372,10 @@ setup_ydotool() {
         YDOTOOL_VERSION="$(ydotool_version)"
         if [[ "$YDOTOOL_VERSION" == "0.1" ]]; then
             info "ydotool 0.1.x uses /dev/uinput directly; no ydotoold service is needed."
+        elif [[ "$(systemctl --user show -p LoadState --value ydotool.service 2>/dev/null || true)" == "masked" ]]; then
+            warn "ydotoold can't be reached, and ydotool.service is masked, so it is left alone."
+            echo "  To use it: systemctl --user unmask ydotool.service && systemctl --user enable --now ydotool.service"
+            echo "  'copyninja doctor' explains the other ways."
         # Not `list-unit-files | grep -q`: that can trip pipefail via SIGPIPE.
         elif systemctl --user cat ydotool.service &>/dev/null; then
             if ! systemctl --user is-active ydotool.service &>/dev/null; then
@@ -1002,9 +1023,9 @@ main() {
             warn "Could not detect session type. Proceeding anyway — installing both Wayland and X11 tools."
         fi
         check_dependencies
-        setup_ydotool
         get_binary
         install_binary
+        setup_ydotool
     fi
     if [[ "$mode" != "shortcut" ]]; then
         setup_service

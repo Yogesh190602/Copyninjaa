@@ -5,6 +5,8 @@ use crate::config::{self, Config, PasteMode};
 use crate::daemon::session::{self, SessionType};
 use crate::setup;
 use crate::storage::Storage;
+use crate::ydotool::{self, Access, Problem};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -273,6 +275,12 @@ fn check_config(config: &Config, warnings: &[String], gnome_wayland: bool) -> Ve
     if checks.is_empty() {
         checks.push(Check::ok("config has no problems"));
     }
+    if !config.auto_paste {
+        checks.push(Check::warn(
+            "auto_paste = false: picking a clip only copies it",
+            "to paste it too, set auto_paste = true in ~/.config/copyninja/config.toml",
+        ));
+    }
 
     // GNOME hides the focused window, so only "auto" (Shift+Insert) pastes
     // into both terminals and text editors.
@@ -390,27 +398,190 @@ fn check_auto_paste(wayland: Option<bool>) -> Vec<Check> {
     }
     let mut checks = Vec::new();
     if has("ydotool") {
-        checks.push(if ydotool_needs_no_daemon() {
-            Check::ok("ydotool 0.1.x (uses /dev/uinput directly, no daemon needed)")
-        } else if succeeds("pgrep", &["-x", "ydotoold"]) {
-            Check::ok("ydotoold running")
-        } else if !succeeds("systemctl", &["--user", "cat", "ydotool.service"]) {
-            Check::warn(
-                "ydotoold is not running, and the ydotool.service unit is not installed",
-                "ydotool 1.x needs it: start `ydotoold` from your desktop's autostart",
-            )
-        } else if succeeds("systemctl", &["--user", "is-active", "ydotool.service"]) {
-            Check::ok("ydotoold running (user service)")
-        } else {
-            Check::fail(
-                "ydotoold is not running",
-                "systemctl --user enable --now ydotool.service",
-            )
-            .fix(Fix::Ydotool)
+        let shell = own_socket_var();
+        let session = session_socket_var().unwrap_or_else(|| shell.clone());
+        if shell != session {
+            let show = |var: &Option<String>| var.clone().unwrap_or("not set".into());
+            checks.push(Check::warn(
+                format!(
+                    "YDOTOOL_SOCKET differs: {} in this shell, {} in the desktop session",
+                    show(&shell),
+                    show(&session)
+                ),
+                "the picker's shortcut uses the session's, so that one is checked here; set it in ~/.config/environment.d/ and log in again, or don't set it at all",
+            ));
+        }
+        let find = |var: Option<&str>| ydotool::find(var.map(OsStr::new));
+        let found = find(session.as_deref());
+        // Whoever runs a reachable ydotoold, it has /dev/uinput open already.
+        let reachable = matches!(found, Ok(Access::Socket(_)));
+        checks.push(match found {
+            Ok(Access::Direct) => {
+                Check::ok("ydotool 0.1.x (uses /dev/uinput directly, no daemon needed)")
+            }
+            Ok(Access::Socket(path)) => {
+                Check::ok(format!("ydotoold answers on {}", path.display()))
+            }
+            Err(problem) => {
+                // The default path in the variable is as good as no variable.
+                let custom = session
+                    .as_deref()
+                    .filter(|var| Path::new(var) != ydotool::default_socket());
+                let unset = custom.map(|_| find(None));
+                ydotool_problem(&problem, custom, unset, ydotool_unit())
+            }
         });
+        if reachable {
+            return checks;
+        }
     }
     checks.push(check_uinput(&uinput_path()));
     checks
+}
+
+/// The state of the ydotool.service user unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unit {
+    Missing,
+    Masked,
+    Stopped,
+    Running,
+}
+
+fn ydotool_unit() -> Unit {
+    const ARGS: [&str; 7] = [
+        "--user",
+        "show",
+        "ydotool.service",
+        "-p",
+        "LoadState",
+        "-p",
+        "ActiveState",
+    ];
+    let state = output("systemctl", &ARGS).unwrap_or_default();
+    let is = |line: &str| state.lines().any(|l| l == line);
+    if is("LoadState=masked") {
+        Unit::Masked
+    } else if !is("LoadState=loaded") {
+        Unit::Missing
+    } else if is("ActiveState=active") {
+        Unit::Running
+    } else {
+        Unit::Stopped
+    }
+}
+
+/// Explain why ydotool can't paste. `custom` is a YDOTOOL_SOCKET that isn't
+/// the default path, and `unset` what would be found without it.
+fn ydotool_problem(
+    problem: &Problem,
+    custom: Option<&str>,
+    unset: Option<Result<Access, Problem>>,
+    unit: Unit,
+) -> Check {
+    const START: &str = "systemctl --user enable --now ydotool.service";
+
+    if let Problem::Hijacked(path) = problem {
+        let remove = format!("sudo rm {}", path.display());
+        return Check::fail(problem.to_string(), remove).needs_root();
+    }
+    if let Some(var) = custom {
+        let advice = match unset {
+            Some(Ok(Access::Socket(path))) => format!(
+                "remove YDOTOOL_SOCKET where it is set (often ~/.config/environment.d/) and log in again: the ydotoold on {} is found without it",
+                path.display()
+            ),
+            _ => format!(
+                "start ydotoold with --socket-path={}, or remove YDOTOOL_SOCKET where it is set (often ~/.config/environment.d/), log in again and run this again",
+                var
+            ),
+        };
+        return Check::fail(
+            format!("YDOTOOL_SOCKET is set, but {}", problem),
+            match problem {
+                Problem::Denied(_) => socket_own_advice(),
+                _ => advice,
+            },
+        );
+    }
+
+    let (text, advice) = match unit {
+        Unit::Stopped => (problem.to_string(), START.to_string()),
+        Unit::Masked => (
+            format!("{}, and ydotool.service is masked", problem),
+            format!("masking turned it off on purpose, so CopyNinja won't undo it; to use it: systemctl --user unmask ydotool.service && {}", START),
+        ),
+        Unit::Missing => (
+            format!("{}, and the ydotool.service unit is not installed", problem),
+            "ydotool 1.x needs it: start `ydotoold` from your desktop's autostart".to_string(),
+        ),
+        Unit::Running => (
+            format!("ydotool.service is active, but {}", problem),
+            "systemctl --user restart ydotool.service (see why with: journalctl --user -u ydotool -n 20)".to_string(),
+        ),
+    };
+    let check = match problem {
+        Problem::Denied(_) if unit == Unit::Stopped => {
+            Check::fail(text, format!("{}, or {}", advice, socket_own_advice()))
+        }
+        Problem::Denied(_) => Check::fail(problem.to_string(), socket_own_advice()),
+        _ => Check::fail(text, advice),
+    };
+    if unit == Unit::Stopped {
+        check.fix(Fix::Ydotool)
+    } else {
+        check
+    }
+}
+
+fn socket_own_advice() -> String {
+    // The group doesn't matter with ydotoold's default mode, 0600.
+    let uid = session::uid().map_or("UID".to_string(), |uid| uid.to_string());
+    format!(
+        "add --socket-own={}:{} where that ydotoold is started (often a system service) and restart it",
+        uid, uid
+    )
+}
+
+fn own_socket_var() -> Option<String> {
+    std::env::var(ydotool::SOCKET_VAR)
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+/// YDOTOOL_SOCKET in the desktop session, or None if that can't be read.
+fn session_socket_var() -> Option<Option<String>> {
+    output("systemctl", &["--user", "show-environment"]).map(|vars| {
+        vars.lines()
+            .find_map(|line| line.strip_prefix("YDOTOOL_SOCKET="))
+            .map(unquote)
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// systemctl prints unusual values as $'...'.
+fn unquote(value: &str) -> String {
+    match value.strip_prefix("$'").and_then(|v| v.strip_suffix('\'')) {
+        Some(quoted) => quoted.replace("\\'", "'").replace("\\\\", "\\"),
+        None => value.to_string(),
+    }
+}
+
+/// `copyninja ydotool-socket`: lets install.sh ask whether a usable ydotoold
+/// is already running.
+pub fn print_ydotool_socket() -> bool {
+    let var = session_socket_var().unwrap_or_else(own_socket_var);
+    match ydotool::find(var.as_deref().map(OsStr::new)) {
+        Ok(Access::Socket(path)) => {
+            println!("{}", path.display());
+            true
+        }
+        Ok(Access::Direct) => false,
+        Err(problem) => {
+            eprintln!("{}", problem);
+            false
+        }
+    }
 }
 
 fn check_uinput(path: &Path) -> Check {
@@ -434,17 +605,6 @@ fn uinput_path() -> PathBuf {
         return path.into();
     }
     PathBuf::from("/dev/uinput")
-}
-
-/// ydotool has no --version, but only 0.1.x lists a "recorder" tool in its
-/// help, and only 1.x mentions YDOTOOL_SOCKET (same check as install.sh).
-fn ydotool_needs_no_daemon() -> bool {
-    let Ok(output) = Command::new("ydotool").arg("help").output() else {
-        return false;
-    };
-    let help = [output.stdout, output.stderr].concat();
-    let help = String::from_utf8_lossy(&help);
-    help.contains("recorder") && !help.contains("YDOTOOL_SOCKET")
 }
 
 /// GTK 4 isn't checked: without it this program couldn't have started.
@@ -778,6 +938,47 @@ mod tests {
         )
         .unwrap();
         assert!(mentions_picker(dir.path(), 4));
+    }
+
+    #[test]
+    fn each_ydotool_problem_gets_its_own_advice() {
+        let path = PathBuf::from("/run/y.sock");
+        let var = Some("/run/y.sock");
+        let expect = |check: Check, text: &str, advice: &str, fix: bool| {
+            assert_eq!(check.level, Level::Fail);
+            assert!(check.text.contains(text), "{}", check.text);
+            assert!(check.advice.contains(advice), "{}", check.advice);
+            assert_eq!(check.fix, fix.then_some(Fix::Ydotool), "{}", check.text);
+        };
+
+        let stopped = |unit| ydotool_problem(&Problem::NotRunning, None, None, unit);
+        expect(stopped(Unit::Stopped), "not running", "enable --now", true);
+        expect(stopped(Unit::Masked), "is masked", "unmask", false);
+        expect(stopped(Unit::Missing), "not installed", "autostart", false);
+
+        let denied = Problem::Denied(path.clone());
+        let denied = |var, unit| ydotool_problem(&denied, var, None, unit);
+        let (text, own) = ("no permission", "--socket-own=");
+        expect(denied(None, Unit::Masked), text, own, false);
+        expect(denied(None, Unit::Stopped), text, "enable --now", true);
+        expect(denied(var, Unit::Stopped), text, own, false);
+
+        let dead = Problem::Dead(path.clone());
+        let dead = |unset| ydotool_problem(&dead, var, unset, Unit::Stopped);
+        let text = "YDOTOOL_SOCKET is set, but no ydotoold";
+        expect(dead(None), text, "--socket-path=/run/y.sock", false);
+        let live = Some(Ok(Access::Socket("/run/live.sock".into())));
+        expect(dead(live), text, "/run/live.sock is found without", false);
+
+        let hijacked = ydotool_problem(&Problem::Hijacked(path), None, None, Unit::Missing);
+        assert!(hijacked.root);
+        expect(hijacked, "another user", "sudo rm /run/y.sock", false);
+    }
+
+    #[test]
+    fn systemctl_quoting_is_undone() {
+        assert_eq!(unquote("/run/a.sock"), "/run/a.sock");
+        assert_eq!(unquote(r"$'/run/it\'s a\\b'"), r"/run/it's a\b");
     }
 
     #[test]
